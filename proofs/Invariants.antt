@@ -3,7 +3,7 @@ mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use length
 from Rattle.rattle_journal.crate.given {𝓁} use
-    crc32c-given, frame-given, frame_all-given, recover-given
+    crc32c-given, frame_flagged-given, frame_all-given, unpack_batch-given, recover-given
 
 abbrev pub crc32c : crc32c-given
 crc32c = record {
@@ -13,8 +13,8 @@ crc32c = record {
   loop-bit-measure = λ now. 8 - now.bit;
 }
 
-abbrev pub frame : frame-given
-frame = record {
+abbrev pub frame_flagged : frame_flagged-given
+frame_flagged = record {
   loop-i = λ now. now.i ≤ 4;
   loop-i-measure = λ now. 4 - now.i;
   loop-j = λ now. now.j ≤ 4;
@@ -37,4 +37,12 @@ frame_all = record {
   loop-i-measure = λ now. length now.args.payloads - now.i;
   loop-k = λ now. now.k ≤ length now.framed;
   loop-k-measure = λ now. length now.framed - now.k;
+}
+
+abbrev pub unpack_batch : unpack_batch-given
+unpack_batch = record {
+  loop-at = λ now. now.at ≤ length now.args.body.now;
+  loop-at-measure = λ now. length now.args.body - now.at;
+  loop-i = λ now. (now.i ≤ now.size) × (now.start + now.size ≤ length now.args.body.now);
+  loop-i-measure = λ now. now.size - now.i;
 }
