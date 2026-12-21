@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "cases",
+    deps = [
+        "@rattle//library/std",
+        "//:rattle_journal",
+    ],
+)

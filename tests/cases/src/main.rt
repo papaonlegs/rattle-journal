@@ -1,0 +1,373 @@
+//! Self-checking tests for the journal. Exits non-zero on any failure.
+//!
+//! The cases that matter are the crash simulations: a journal that round-trips
+//! cleanly proves almost nothing, because the whole point is what survives a
+//! power cut in the middle of a write.
+#![dialect(Rust)]
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::string::String;
+use std::vec::Vec;
+
+use rattle_journal::{
+    MAX_RECORD, Stopped, append, append_all, checkpoint, crc32c, frame, frame_all, read_log,
+    recover, truncate_to, write_atomically,
+};
+
+fn put(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+fn say(out: &mut Vec<u8>, fails: &mut u32, ok: bool, label: &str) {
+    put(out, if ok { "ok   " } else { "FAIL " });
+    put(out, label);
+    out.push(b'\n');
+    if !ok {
+        *fails += 1;
+    }
+}
+
+fn join(a: &str, b: &str) -> String {
+    let mut s = String::new();
+    s.push_str(a);
+    s.push_str("/");
+    s.push_str(b);
+    s
+}
+
+fn bytes_of(s: &str) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let b = s.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        v.push(b[i]);
+        i += 1;
+    }
+    v
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> io::Result<ExitCode> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut fails: u32 = 0;
+
+    let args: Vec<String> = env::args().collect();
+    let dir = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        String::from("/tmp/journal-test")
+    };
+    fs::create_dir_all(dir.as_str())?;
+
+    // ---- CRC-32C ---------------------------------------------------------
+    put(&mut out, "CRC-32C (Castagnoli)\n");
+    say(&mut out, &mut fails, crc32c("".as_bytes()) == 0, "  crc32c(\"\") == 0");
+    // The standard check value every CRC-32C implementation is measured against.
+    say(
+        &mut out,
+        &mut fails,
+        crc32c("123456789".as_bytes()) == 0xe3069283,
+        "  crc32c(\"123456789\") == 0xe3069283, the standard check value",
+    );
+    // Distinct from the IEEE polynomial gzip uses, which would give 0xcbf43926.
+    say(
+        &mut out,
+        &mut fails,
+        crc32c("123456789".as_bytes()) != 0xcbf43926,
+        "  and is not the IEEE polynomial",
+    );
+
+    // ---- framing ---------------------------------------------------------
+    put(&mut out, "\nframing\n");
+    let one = bytes_of("first record");
+    let framed = frame(one.as_slice());
+    let framed_ok = match framed {
+        Some(ref f) => f.len() == one.len() + 8,
+        None => false,
+    };
+    say(&mut out, &mut fails, framed_ok, "  a frame is the payload plus eight header bytes");
+
+    match framed {
+        Some(ref f) => {
+            let back = recover(f.as_slice());
+            say(
+                &mut out,
+                &mut fails,
+                back.records.len() == 1
+                    && same(back.records[0].as_slice(), one.as_slice())
+                    && back.stopped == Stopped::Clean,
+                "  round-trips, and reports a clean log",
+            );
+        }
+        None => say(&mut out, &mut fails, false, "  round-trips"),
+    }
+
+    let empty: [u8; 0] = [];
+    let nothing = recover(&empty);
+    say(
+        &mut out,
+        &mut fails,
+        nothing.records.len() == 0 && nothing.stopped == Stopped::Clean,
+        "  an empty log is clean and has no records",
+    );
+
+    // ---- crash simulation: the point of the whole thing -------------------
+    put(&mut out, "\ncrash simulation\n");
+
+    let mut two: Vec<Vec<u8>> = Vec::new();
+    two.push(bytes_of("alpha"));
+    two.push(bytes_of("beta"));
+    let batch = match frame_all(&two) {
+        Some(b) => b,
+        None => Vec::new(),
+    };
+
+    // A crash partway through the second record. The first must survive whole.
+    let mut cut: usize = batch.len() - 2;
+    let mut torn: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < cut {
+        torn.push(batch[i]);
+        i += 1;
+    }
+    let after_crash = recover(torn.as_slice());
+    say(
+        &mut out,
+        &mut fails,
+        after_crash.records.len() == 1 && same(after_crash.records[0].as_slice(), "alpha".as_bytes()),
+        "  a crash mid-record keeps every earlier record",
+    );
+    say(
+        &mut out,
+        &mut fails,
+        after_crash.stopped == Stopped::TornTail,
+        "  and reports a torn tail, not corruption",
+    );
+    say(
+        &mut out,
+        &mut fails,
+        after_crash.good_bytes == 5 + 8,
+        "  good_bytes points just past the last whole record",
+    );
+
+    // A crash inside the header itself.
+    let mut stub: Vec<u8> = Vec::new();
+    let mut h: usize = 0;
+    while h < 5 {
+        stub.push(batch[h]);
+        h += 1;
+    }
+    say(
+        &mut out,
+        &mut fails,
+        recover(stub.as_slice()).stopped == Stopped::TornTail,
+        "  a crash inside a header is a torn tail too",
+    );
+
+    // Bit rot in a record body is corruption, and must be told apart from a
+    // torn tail --- one is expected after a power cut, the other is not.
+    let mut rotted: Vec<u8> = Vec::new();
+    let mut r: usize = 0;
+    while r < batch.len() {
+        rotted.push(batch[r]);
+        r += 1;
+    }
+    rotted[9] = rotted[9] ^ 0x20;
+    let bad = recover(rotted.as_slice());
+    say(
+        &mut out,
+        &mut fails,
+        bad.stopped == Stopped::Corrupt,
+        "  a flipped bit in a payload is reported as corruption",
+    );
+    say(
+        &mut out,
+        &mut fails,
+        bad.records.len() == 0,
+        "  and nothing after it is returned, rather than a hole presented as history",
+    );
+
+    // An absurd length field, which without a cap is a 4 GiB allocation.
+    let mut huge: [u8; 12] = [0; 12];
+    huge[0] = 0xff;
+    huge[1] = 0xff;
+    huge[2] = 0xff;
+    huge[3] = 0xff;
+    say(
+        &mut out,
+        &mut fails,
+        recover(&huge).stopped == Stopped::TooLong,
+        "  a length past the maximum is refused, not allocated",
+    );
+
+    // Random bytes must not yield records.
+    let mut noise: [u8; 512] = [0; 512];
+    let mut n: usize = 0;
+    while n < 512 {
+        noise[n] = ((n * 37 + 11) & 0xff) as u8;
+        n += 1;
+    }
+    say(
+        &mut out,
+        &mut fails,
+        recover(&noise).records.len() == 0,
+        "  512 bytes of noise yield no records",
+    );
+
+    // ---- real files ------------------------------------------------------
+    put(&mut out, "\non disk\n");
+    let log = join(dir.as_str(), "audit.log");
+    let snap = join(dir.as_str(), "audit.snap");
+    let scratch = join(dir.as_str(), "audit.snap.new");
+    let _ = fs::remove_file(log.as_str());
+    let _ = fs::remove_file(snap.as_str());
+
+    append(log.as_str(), "one".as_bytes())?;
+    append(log.as_str(), "two".as_bytes())?;
+    let read_back = read_log(log.as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        read_back.records.len() == 2
+            && same(read_back.records[0].as_slice(), "one".as_bytes())
+            && same(read_back.records[1].as_slice(), "two".as_bytes()),
+        "  appends are read back in order",
+    );
+
+    // Reading a log that does not exist is an empty log, not an error: that is
+    // the state before anything has been written.
+    let absent = read_log(join(dir.as_str(), "nope.log").as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        absent.records.len() == 0 && absent.stopped == Stopped::Clean,
+        "  a missing log is empty, not an error",
+    );
+
+    // Two records under one fsync: both or neither.
+    let mut pair: Vec<Vec<u8>> = Vec::new();
+    pair.push(bytes_of("tx-a"));
+    pair.push(bytes_of("tx-b"));
+    append_all(log.as_str(), &pair)?;
+    let four = read_log(log.as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        four.records.len() == 4,
+        "  a batch appends every record in it",
+    );
+
+    // Atomic replace over an existing file.
+    write_atomically(snap.as_str(), scratch.as_str(), dir.as_str(), "first snapshot".as_bytes())?;
+    write_atomically(snap.as_str(), scratch.as_str(), dir.as_str(), "second snapshot".as_bytes())?;
+    let snapped = fs::read(snap.as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        same(snapped.as_slice(), "second snapshot".as_bytes()),
+        "  a snapshot replaces an existing file atomically",
+    );
+    say(
+        &mut out,
+        &mut fails,
+        match fs::metadata(scratch.as_str()) {
+            Ok(_) => false,
+            Err(_) => true,
+        },
+        "  and leaves no scratch file behind",
+    );
+
+    // Checkpoint: snapshot, then empty the log.
+    checkpoint(
+        snap.as_str(),
+        scratch.as_str(),
+        log.as_str(),
+        dir.as_str(),
+        "checkpointed".as_bytes(),
+    )?;
+    let after = read_log(log.as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        after.records.len() == 0,
+        "  a checkpoint empties the log",
+    );
+    let kept = fs::read(snap.as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        same(kept.as_slice(), "checkpointed".as_bytes()),
+        "  and the snapshot holds what was checkpointed",
+    );
+
+    // Truncating a torn tail leaves a log the next append can extend. Without
+    // this, every future read stops at the partial frame and silently discards
+    // everything written after it.
+    let _ = fs::remove_file(log.as_str());
+    append(log.as_str(), "keep".as_bytes())?;
+    {
+        let mut raw = fs::read(log.as_str())?;
+        let mut partial: Vec<u8> = Vec::new();
+        let mut p: usize = 0;
+        while p < raw.len() {
+            partial.push(raw[p]);
+            p += 1;
+        }
+        partial.push(0);
+        partial.push(0);
+        partial.push(0);
+        partial.push(9);
+        fs::write(log.as_str(), partial.as_slice())?;
+    }
+    let damaged = read_log(log.as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        damaged.stopped == Stopped::TornTail && damaged.records.len() == 1,
+        "  a torn tail on disk is detected",
+    );
+    truncate_to(log.as_str(), damaged.good_bytes)?;
+    append(log.as_str(), "added after repair".as_bytes())?;
+    let repaired = read_log(log.as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        repaired.stopped == Stopped::Clean
+            && repaired.records.len() == 2
+            && same(repaired.records[1].as_slice(), "added after repair".as_bytes()),
+        "  truncating it lets later appends be read, instead of being lost",
+    );
+
+    if fails == 0 {
+        put(&mut out, "\nPASS --- every case behaved as expected.\n");
+    } else {
+        put(&mut out, "\nFAILED\n");
+    }
+    io::stdout().write_all(out.as_slice())?;
+    Ok(if fails == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}

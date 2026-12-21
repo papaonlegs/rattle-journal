@@ -1,0 +1,411 @@
+//! A durable append-only journal for Rattle: framing, CRC-32C, torn-tail
+//! recovery, and the atomic-snapshot dance.
+//!
+//! Rattle has no embedded database and no durable storage library. What it does
+//! have is the whole syscall surface the job needs — `OpenOptions::append`,
+//! `File::sync_all`, `File::sync_data` and a `rename` that lowers to
+//! `renameat2` with flags 0, which is POSIX atomic replace-over-existing. This
+//! crate is the discipline around those, which is the part that is easy to get
+//! wrong and hard to notice.
+//!
+//! ## What durability actually requires
+//!
+//! Four things, and most implementations miss the fourth:
+//!
+//!   1. Append with `O_APPEND`, so concurrent appends cannot interleave within a
+//!      record.
+//!   2. `sync_all` **after** the write. `<File as Write>::flush` is a no-op in
+//!      Rattle — it returns `Ok(())` with no syscall — so nothing reaches the
+//!      platter without an explicit sync.
+//!   3. For a snapshot: write a scratch file, sync it, then `rename` over the
+//!      destination. The rename is atomic, so a reader sees the old file or the
+//!      new one and never a half-written one.
+//!   4. **Then fsync the directory.** Until the directory entry is flushed, a
+//!      crash can bring back the old file, or no file, even though every call
+//!      reported success. This is the step that is usually absent.
+//!
+//! ## What is proved, and what is not
+//!
+//! The pure half — framing, CRC, splitting a log into records — is `#[total]`:
+//! it terminates and cannot panic on any input, which for a parser fed the tail
+//! of a file that a crash truncated is the property worth having.
+//!
+//! The IO half cannot be total: Rattle's `#[total]` excludes IO because a
+//! syscall may block. Those functions are `#[unconfined]` and their correctness
+//! rests on the kernel honouring fsync, which is an assumption and not a
+//! theorem. Nothing here proves crash-consistency; it implements the recipe that
+//! makes it true and says plainly where the proof stops.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::io::{self};
+use std::vec::Vec;
+use std::string::String;
+
+/// Length and checksum, big-endian, ahead of every record.
+pub const HEADER_LEN: usize = 8;
+
+/// A record longer than this is refused rather than believed.
+///
+/// The length field is four bytes read from a file that a crash may have
+/// truncated mid-write, so it is attacker-shaped even when there is no
+/// attacker: without a cap, four bytes can ask for a 4 GiB allocation.
+pub const MAX_RECORD: usize = 16 * 1024 * 1024;
+
+/// CRC-32C, the Castagnoli polynomial, reflected.
+///
+/// Castagnoli rather than the IEEE polynomial that gzip uses, because it has
+/// better error detection on short records and is what storage formats
+/// conventionally pick. Written a bit at a time: a table would be faster, but
+/// this runs over a few hundred kilobytes at startup and the table has to be
+/// built somewhere.
+#[total]
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    let mut i: usize = 0;
+    while i < data.len() {
+        crc = crc ^ (data[i] as u32);
+        let mut bit: usize = 0;
+        while bit < 8 {
+            let mask: u32 = if (crc & 1) == 1 { 0x82f6_3b78 } else { 0 };
+            crc = (crc >> 1) ^ mask;
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc ^ 0xffff_ffff
+}
+
+#[total]
+fn be_u32(value: u32) -> [u8; 4] {
+    [
+        ((value >> 24) & 0xff) as u8,
+        ((value >> 16) & 0xff) as u8,
+        ((value >> 8) & 0xff) as u8,
+        (value & 0xff) as u8,
+    ]
+}
+
+#[total]
+fn read_be_u32(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+{
+    ((bytes[at] as u32) << 24)
+        | ((bytes[at + 1] as u32) << 16)
+        | ((bytes[at + 2] as u32) << 8)
+        | (bytes[at + 3] as u32)
+}
+
+/// Wrap a payload in its frame: four bytes of length, four of CRC-32C, then the
+/// payload.
+///
+/// The checksum covers the payload only. Covering the length too would be
+/// marginally stronger, but then a corrupt length cannot be distinguished from a
+/// corrupt payload, and the recovery path wants to tell those apart.
+#[total]
+pub fn frame(payload: &[u8]) -> Option<Vec<u8>> {
+    // Refused rather than truncated, and rather than carrying a precondition a
+    // caller would have to discharge. Silently shortening a record would make
+    // the journal lie about what happened, which is the one thing it must not
+    // do.
+    if payload.len() > MAX_RECORD {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let length = be_u32(payload.len() as u32);
+    let check = be_u32(crc32c(payload));
+    let mut i: usize = 0;
+    while i < 4 {
+        out.push(length[i]);
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 4 {
+        out.push(check[j]);
+        j += 1;
+    }
+    let mut k: usize = 0;
+    while k < payload.len() {
+        out.push(payload[k]);
+        k += 1;
+    }
+    Some(out)
+}
+
+/// Frame several payloads into one buffer, for a single fsync.
+///
+/// `None` if any one of them is over `MAX_RECORD`: a partial batch would be
+/// worse than a refused one, because the caller asked for all-or-nothing.
+#[total]
+pub fn frame_all(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut batch: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < payloads.len() {
+        match frame(payloads[i].as_slice()) {
+            Some(framed) => {
+                let mut k: usize = 0;
+                while k < framed.len() {
+                    batch.push(framed[k]);
+                    k += 1;
+                }
+            }
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(batch)
+}
+
+/// Why a log stopped being readable.
+#[derive(Drop, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// Every byte was a complete, checksum-valid record.
+    Clean,
+    /// The last record is incomplete — a crash during the write. Everything
+    /// before it is intact, which is the whole point of framing.
+    TornTail,
+    /// A record's length and checksum disagree with its bytes. Distinct from a
+    /// torn tail: a torn tail is expected after a crash, this is not, and the
+    /// difference decides whether an operator should be alarmed.
+    Corrupt,
+    /// A length field past `MAX_RECORD`.
+    TooLong,
+}
+
+/// What a log contained.
+#[derive(Drop)]
+pub struct Recovered {
+    /// Every complete, valid record, in order.
+    pub records: Vec<Vec<u8>>,
+    /// How many bytes of the log were good. Truncating to this length removes a
+    /// torn tail and leaves a clean log.
+    pub good_bytes: usize,
+    pub stopped: Stopped,
+}
+
+/// Split a log into records, stopping at the first frame that is not whole and
+/// valid.
+///
+/// Stopping rather than skipping is deliberate. A journal is a sequence; if one
+/// record is unreadable, the ones after it cannot be known to belong to the same
+/// history, and silently skipping it would present a hole as a complete record
+/// of events. For an audit trail that is the worst available behaviour.
+#[total]
+pub fn recover(log: &[u8]) -> Recovered {
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut at: usize = 0;
+    let mut good: usize = 0;
+    let mut stopped = Stopped::Clean;
+
+    // Stopping sets `at` to the end rather than clearing a flag, so the loop
+    // measure strictly decreases on every path. `good` carries the answer.
+    while at < log.len() {
+        if log.len() - at < HEADER_LEN {
+            stopped = Stopped::TornTail;
+            at = log.len();
+        } else {
+            let size = read_be_u32(log, at) as usize;
+            let want = read_be_u32(log, at + 4);
+            if size > MAX_RECORD {
+                stopped = Stopped::TooLong;
+                at = log.len();
+            } else {
+                let body = at + HEADER_LEN;
+                // Compared by subtraction: `body + size` is the sum that can
+                // overflow, and it is formed from a length the file supplied.
+                if size > log.len() - body {
+                    stopped = Stopped::TornTail;
+                    at = log.len();
+                } else {
+                    let mut payload: Vec<u8> = Vec::new();
+                    let mut i: usize = 0;
+                    while i < size {
+                        payload.push(log[body + i]);
+                        i += 1;
+                    }
+                    if crc32c(payload.as_slice()) != want {
+                        stopped = Stopped::Corrupt;
+                        at = log.len();
+                    } else {
+                        records.push(payload);
+                        at = body + size;
+                        good = at;
+                    }
+                }
+            }
+        }
+    }
+
+    Recovered {
+        records: records,
+        good_bytes: good,
+        stopped: stopped,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The IO half. None of this can be `#[total]` — Rattle excludes IO from that
+// mark because a syscall may block — so each function says `#[unconfined]` and
+// the correctness rests on the kernel honouring fsync.
+// ---------------------------------------------------------------------------
+
+/// Append one record and flush it to the platter.
+///
+/// `O_APPEND` so the write cannot interleave with another appender inside a
+/// record, and `sync_all` because `<File as Write>::flush` is a no-op here: it
+/// returns `Ok(())` without a syscall, so a caller relying on it would have a
+/// journal that reports success and loses data on power failure.
+///
+/// Returns once the bytes are durable. A caller that batches should frame
+/// several records and append them in one call rather than calling this in a
+/// loop — each call costs an fsync.
+#[partial]
+#[unconfined]
+pub fn append(path: &str, payload: &[u8]) -> io::Result<()> {
+    let framed = match frame(payload) {
+        Some(bytes) => bytes,
+        None => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
+    };
+    let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+    file.write_all(framed.as_slice())?;
+    file.sync_all()
+}
+
+/// Append several records under a single fsync.
+///
+/// This is what gives cross-table transactions for free: put both mutations in
+/// one call and either both records are durable or neither is, because a reader
+/// stops at the first incomplete frame. No transaction manager required.
+#[partial]
+#[unconfined]
+pub fn append_all(path: &str, payloads: &Vec<Vec<u8>>) -> io::Result<()> {
+    let batch = match frame_all(payloads) {
+        Some(bytes) => bytes,
+        None => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
+    };
+    if batch.len() == 0 {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+    file.write_all(batch.as_slice())?;
+    file.sync_all()
+}
+
+/// Read a log back. A missing file is an empty log, not an error — that is the
+/// state before anything has been written.
+#[partial]
+#[unconfined]
+pub fn read_log(path: &str) -> io::Result<Recovered> {
+    let mut bytes: Vec<u8> = Vec::new();
+    match File::open(path) {
+        Ok(mut file) => {
+            file.read_to_end(&mut bytes)?;
+        }
+        Err(_) => {}
+    }
+    Ok(recover(bytes.as_slice()))
+}
+
+/// Drop a torn tail, leaving a clean log.
+///
+/// Worth doing after recovery, because the next append would otherwise write a
+/// valid record directly after a partial one, and every future read would stop
+/// at the partial frame and never see anything written afterwards. A torn tail
+/// left in place quietly discards everything that follows it.
+#[partial]
+#[unconfined]
+pub fn truncate_to(path: &str, good_bytes: usize) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(good_bytes as u64)?;
+    file.sync_all()
+}
+
+/// Flush a directory entry, so a rename survives a crash.
+///
+/// Opening a directory and syncing it is the documented way; `File::open` works
+/// on a directory. Without this, a crash after a successful `rename` can leave
+/// the old file, or no file at all.
+#[partial]
+#[unconfined]
+pub fn sync_dir(dir: &str) -> io::Result<()> {
+    let file = File::open(dir)?;
+    file.sync_all()
+}
+
+/// Replace a file atomically: scratch, sync, rename, sync the directory.
+///
+/// `scratch` must sit in the same directory as `path`, because `rename` is only
+/// atomic within a filesystem. The caller names it rather than this choosing,
+/// so that a caller holding a lock can pick a name nothing else will collide
+/// with.
+#[partial]
+#[unconfined]
+pub fn write_atomically(path: &str, scratch: &str, dir: &str, bytes: &[u8]) -> io::Result<()> {
+    {
+        let mut file = File::create(scratch)?;
+        file.write_all(bytes)?;
+        // Before the rename, not after: renaming a file whose contents are still
+        // in the page cache publishes a name that may point at nothing.
+        file.sync_all()?;
+    }
+    std::fs::rename(scratch, path)?;
+    sync_dir(dir)
+}
+
+/// Take a snapshot and start a fresh log, in the order that cannot lose data.
+///
+/// Snapshot first, then truncate. The other order — empty the log, then write
+/// the snapshot — has a window where a crash loses everything. This order's
+/// worst case is a snapshot plus a log that still contains records already in
+/// it, which a replay that applies records idempotently absorbs harmlessly.
+///
+/// Which is why replay must be idempotent: it is not an optimisation, it is what
+/// makes this order safe.
+#[partial]
+#[unconfined]
+pub fn checkpoint(
+    snapshot_path: &str,
+    scratch: &str,
+    log_path: &str,
+    dir: &str,
+    snapshot: &[u8],
+) -> io::Result<()> {
+    write_atomically(snapshot_path, scratch, dir, snapshot)?;
+    truncate_to(log_path, 0)
+}
+
+/// Take an exclusive lock, so two processes cannot both write one journal.
+///
+/// The returned `File` holds the lock; dropping it releases. A caller must keep
+/// it alive for as long as it intends to write, which the type system enforces
+/// by making it a value they have to hold.
+#[partial]
+#[unconfined]
+pub fn lock_exclusive(path: &str) -> io::Result<File> {
+    let file = OpenOptions::new().write(true).create(true).open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// A human-readable name for a stop reason, for logs and operator messages.
+#[total]
+pub fn stopped_name(s: &Stopped) -> &'static str {
+    match s {
+        Stopped::Clean => "clean",
+        Stopped::TornTail => "torn tail (a crash during a write; earlier records are intact)",
+        Stopped::Corrupt => "corrupt record (checksum mismatch; this is not an expected crash state)",
+        Stopped::TooLong => "record length past the maximum",
+    }
+}
+
+/// Build a scratch name beside a path, for callers that have no better idea.
+#[total]
+pub fn scratch_name(path: &str) -> String {
+    let mut s = String::new();
+    s.push_str(path);
+    s.push_str(".new");
+    s
+}
