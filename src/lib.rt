@@ -48,6 +48,19 @@ use std::string::String;
 /// Length and checksum, big-endian, ahead of every record.
 pub const HEADER_LEN: usize = 8;
 
+/// The top bit of a frame's length field marks a batch frame.
+///
+/// A batch frame's payload is the plain frames of every record in the batch,
+/// concatenated, under one length and one CRC — so a batch is exactly as atomic
+/// as a single record. Lengths never exceed `MAX_RECORD`, so this bit was never
+/// set by 0.1.0, and every log 0.1.0 wrote reads the same way here. A 0.1.0
+/// reader meeting a batch frame sees a length past the maximum and stops with
+/// `TooLong`: it refuses the batch rather than misreading it.
+pub const BATCH_FLAG: u32 = 0x8000_0000;
+
+/// The bits of a length field that hold the length.
+const LENGTH_MASK: u32 = 0x7fff_ffff;
+
 /// A record longer than this is refused rather than believed.
 ///
 /// The length field is four bytes read from a file that a crash may have
@@ -107,6 +120,13 @@ fn read_be_u32(bytes: &[u8], at: usize) -> u32
 /// corrupt payload, and the recovery path wants to tell those apart.
 #[total]
 pub fn frame(payload: &[u8]) -> Option<Vec<u8>> {
+    frame_flagged(payload, 0)
+}
+
+/// A frame whose length field also carries `flag`, which is `0` or
+/// `BATCH_FLAG`.
+#[total]
+fn frame_flagged(payload: &[u8], flag: u32) -> Option<Vec<u8>> {
     // Refused rather than truncated, and rather than carrying a precondition a
     // caller would have to discharge. Silently shortening a record would make
     // the journal lie about what happened, which is the one thing it must not
@@ -115,7 +135,7 @@ pub fn frame(payload: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out: Vec<u8> = Vec::new();
-    let length = be_u32(payload.len() as u32);
+    let length = be_u32((payload.len() as u32) | (flag & BATCH_FLAG));
     let check = be_u32(crc32c(payload));
     let mut i: usize = 0;
     while i < 4 {
@@ -135,10 +155,14 @@ pub fn frame(payload: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Frame several payloads into one buffer, for a single fsync.
+/// Frame several payloads as consecutive plain records.
 ///
-/// `None` if any one of them is over `MAX_RECORD`: a partial batch would be
-/// worse than a refused one, because the caller asked for all-or-nothing.
+/// `None` if any one of them is over `MAX_RECORD`. The result is *not* atomic
+/// under a crash: each record has its own frame, so a cut partway through
+/// leaves the whole records before it readable. That is right for a file that
+/// is written whole and published by `write_atomically`, such as a snapshot,
+/// and wrong for appending to a live log. To append several records as one
+/// unit, use `frame_batch`, which is what `append_all` does.
 #[total]
 pub fn frame_all(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>> {
     let mut batch: Vec<u8> = Vec::new();
@@ -157,6 +181,70 @@ pub fn frame_all(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>> {
         i += 1;
     }
     Some(batch)
+}
+
+/// Frame several payloads as one batch frame: all of them or none survive.
+///
+/// The payload of the batch frame is `frame_all` of the payloads, and the whole
+/// of it sits under one length and one CRC, so a crash that keeps part of it
+/// leaves a torn tail that `recover` drops entire. One payload is framed as a
+/// plain record, which is just as atomic and which a 0.1.0 reader can still
+/// read. No payloads give no bytes.
+///
+/// `None` if any payload is over `MAX_RECORD`, or if the framed batch is: a
+/// batch is bounded like a record, so its eight bytes of header per record
+/// count against the cap.
+#[total]
+pub fn frame_batch(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    if payloads.len() == 1 {
+        return frame(payloads[0].as_slice());
+    }
+    let inner = match frame_all(payloads) {
+        Some(bytes) => bytes,
+        None => return None,
+    };
+    if inner.len() == 0 {
+        return Some(inner);
+    }
+    frame_flagged(inner.as_slice(), BATCH_FLAG)
+}
+
+/// Split the payload of a batch frame into its records.
+///
+/// The batch's CRC has already matched, so anything short of a run of whole,
+/// valid, plain frames that ends exactly at the end is not a crash state, and
+/// the answer is `None`, which `recover` reports as `Corrupt`. A batch inside a
+/// batch is refused the same way: its length field is past `MAX_RECORD`.
+#[total]
+fn unpack_batch(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut at: usize = 0;
+    while at < body.len() {
+        if body.len() - at < HEADER_LEN {
+            return None;
+        }
+        let size = read_be_u32(body, at) as usize;
+        let want = read_be_u32(body, at + 4);
+        if size > MAX_RECORD {
+            return None;
+        }
+        let start = at + HEADER_LEN;
+        if size > body.len() - start {
+            return None;
+        }
+        let mut payload: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < size {
+            payload.push(body[start + i]);
+            i += 1;
+        }
+        if crc32c(payload.as_slice()) != want {
+            return None;
+        }
+        records.push(payload);
+        at = start + size;
+    }
+    Some(records)
 }
 
 /// Why a log stopped being readable.
@@ -189,6 +277,10 @@ pub struct Recovered {
 /// Split a log into records, stopping at the first frame that is not whole and
 /// valid.
 ///
+/// A batch frame comes back as the records in it, in order, so `records` holds
+/// exactly the payloads that were appended. Its bytes are one frame: torn, it
+/// is a torn tail and none of it is returned; whole, all of it is.
+///
 /// Stopping rather than skipping is deliberate. A journal is a sequence; if one
 /// record is unreadable, the ones after it cannot be known to belong to the same
 /// history, and silently skipping it would present a hole as a complete record
@@ -207,7 +299,9 @@ pub fn recover(log: &[u8]) -> Recovered {
             stopped = Stopped::TornTail;
             at = log.len();
         } else {
-            let size = read_be_u32(log, at) as usize;
+            let field = read_be_u32(log, at);
+            let batched = (field & BATCH_FLAG) != 0;
+            let size = (field & LENGTH_MASK) as usize;
             let want = read_be_u32(log, at + 4);
             if size > MAX_RECORD {
                 stopped = Stopped::TooLong;
@@ -229,6 +323,20 @@ pub fn recover(log: &[u8]) -> Recovered {
                     if crc32c(payload.as_slice()) != want {
                         stopped = Stopped::Corrupt;
                         at = log.len();
+                    } else if batched {
+                        // A whole batch frame: every record in it, or, if
+                        // its insides do not parse, none and `Corrupt`.
+                        match unpack_batch(payload.as_slice()) {
+                            Some(mut batch) => {
+                                records.append(&mut batch);
+                                at = body + size;
+                                good = at;
+                            }
+                            None => {
+                                stopped = Stopped::Corrupt;
+                                at = log.len();
+                            }
+                        }
                     } else {
                         records.push(payload);
                         at = body + size;
@@ -259,9 +367,9 @@ pub fn recover(log: &[u8]) -> Recovered {
 /// returns `Ok(())` without a syscall, so a caller relying on it would have a
 /// journal that reports success and loses data on power failure.
 ///
-/// Returns once the bytes are durable. A caller that batches should frame
-/// several records and append them in one call rather than calling this in a
-/// loop — each call costs an fsync.
+/// Returns once the bytes are durable. A caller that batches should hand the
+/// records to `append_all` rather than calling this in a loop — each call costs
+/// an fsync, and a loop of appends is not atomic.
 #[partial]
 #[unconfined]
 pub fn append(path: &str, payload: &[u8]) -> io::Result<()> {
@@ -274,15 +382,20 @@ pub fn append(path: &str, payload: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Append several records under a single fsync.
+/// Append several records as one batch, under a single fsync.
 ///
-/// This is what gives cross-table transactions for free: put both mutations in
-/// one call and either both records are durable or neither is, because a reader
-/// stops at the first incomplete frame. No transaction manager required.
+/// All or nothing: the batch is written as one batch frame (see
+/// `frame_batch`) with one length and one CRC, so a crash that persists only
+/// part of the write leaves a torn tail that `recover` drops entire, and
+/// `good_bytes` points before the batch. Put two mutations in one call and a
+/// reader sees both or neither — but only through this crate's reader, which
+/// unpacks the batch; a 0.1.0 reader stops at it with `TooLong`.
+///
+/// `InvalidInput` if a payload is over `MAX_RECORD` or the framed batch is.
 #[partial]
 #[unconfined]
 pub fn append_all(path: &str, payloads: &Vec<Vec<u8>>) -> io::Result<()> {
-    let batch = match frame_all(payloads) {
+    let batch = match frame_batch(payloads) {
         Some(bytes) => bytes,
         None => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
     };

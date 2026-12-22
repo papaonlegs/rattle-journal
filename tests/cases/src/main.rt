@@ -13,8 +13,8 @@ use std::string::String;
 use std::vec::Vec;
 
 use rattle_journal::{
-    MAX_RECORD, Stopped, append, append_all, checkpoint, crc32c, frame, frame_all, read_log,
-    recover, truncate_to, write_atomically,
+    BATCH_FLAG, MAX_RECORD, Stopped, append, append_all, checkpoint, crc32c, frame, frame_all,
+    frame_batch, read_log, recover, truncate_to, write_atomically,
 };
 
 fn put(out: &mut Vec<u8>, s: &str) {
@@ -23,6 +23,22 @@ fn put(out: &mut Vec<u8>, s: &str) {
     while i < b.len() {
         out.push(b[i]);
         i += 1;
+    }
+}
+
+fn put_num(out: &mut Vec<u8>, n: usize) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut v = n;
+    loop {
+        digits.push(b'0' + (v % 10) as u8);
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while digits.len() > 0 {
+        out.push(digits[digits.len() - 1]);
+        digits.pop();
     }
 }
 
@@ -357,6 +373,217 @@ fn main() -> io::Result<ExitCode> {
             && repaired.records.len() == 2
             && same(repaired.records[1].as_slice(), "added after repair".as_bytes()),
         "  truncating it lets later appends be read, instead of being lost",
+    );
+
+    // ---- batch atomicity under a crash -------------------------------------
+    // `append_all` promises all-or-nothing. A crash can persist any prefix of
+    // the write, so cut the log at every byte inside the batch and check that
+    // recovery returns either none of the batch or all of it, never a part.
+    put(&mut out, "\nbatch atomicity\n");
+    let _ = fs::remove_file(log.as_str());
+    append(log.as_str(), "before".as_bytes())?;
+    let batch_start = fs::read(log.as_str())?.len();
+    let mut trio: Vec<Vec<u8>> = Vec::new();
+    trio.push(bytes_of("debit account 7"));
+    trio.push(bytes_of("credit account 9"));
+    trio.push(bytes_of("ledger entry 42"));
+    append_all(log.as_str(), &trio)?;
+    let whole = fs::read(log.as_str())?;
+
+    let mut half_applied: usize = 0;
+    let mut bad_good_bytes: usize = 0;
+    let mut first_bad: usize = 0;
+    let mut c: usize = batch_start + 1;
+    while c < whole.len() {
+        let mut prefix: Vec<u8> = Vec::new();
+        let mut q: usize = 0;
+        while q < c {
+            prefix.push(whole[q]);
+            q += 1;
+        }
+        let got = recover(prefix.as_slice());
+        if got.records.len() != 1 {
+            if half_applied == 0 {
+                first_bad = c;
+            }
+            half_applied += 1;
+        }
+        if got.good_bytes != batch_start {
+            bad_good_bytes += 1;
+        }
+        c += 1;
+    }
+    if half_applied != 0 {
+        put(&mut out, "  (cuts that left part of the batch visible: ");
+        put_num(&mut out, half_applied);
+        put(&mut out, " of ");
+        put_num(&mut out, whole.len() - batch_start - 1);
+        put(&mut out, ", first at byte ");
+        put_num(&mut out, first_bad);
+        put(&mut out, ")\n");
+    }
+    say(
+        &mut out,
+        &mut fails,
+        half_applied == 0,
+        "  a cut at every byte inside a three-record batch leaves none of it",
+    );
+    say(
+        &mut out,
+        &mut fails,
+        bad_good_bytes == 0,
+        "  and good_bytes stops before the batch, so truncating removes all of it",
+    );
+    let full = recover(whole.as_slice());
+    say(
+        &mut out,
+        &mut fails,
+        full.stopped == Stopped::Clean
+            && full.records.len() == 4
+            && same(full.records[1].as_slice(), "debit account 7".as_bytes())
+            && same(full.records[2].as_slice(), "credit account 9".as_bytes())
+            && same(full.records[3].as_slice(), "ledger entry 42".as_bytes())
+            && full.good_bytes == whole.len(),
+        "  the whole batch reads back as its records, in order",
+    );
+
+    // Appends after a batch are read after it.
+    append(log.as_str(), "after".as_bytes())?;
+    let five = read_log(log.as_str())?;
+    say(
+        &mut out,
+        &mut fails,
+        five.stopped == Stopped::Clean
+            && five.records.len() == 5
+            && same(five.records[4].as_slice(), "after".as_bytes()),
+        "  a record appended after a batch is read after it",
+    );
+
+    // ---- compatibility with logs written by 0.1.0 -------------------------
+    put(&mut out, "
+compatibility
+");
+
+    // 0.1.0's append_all wrote plain frames back to back, which is what
+    // frame_all still produces. Such a log must read exactly as it did.
+    let mut old_pair: Vec<Vec<u8>> = Vec::new();
+    old_pair.push(bytes_of("old-a"));
+    old_pair.push(bytes_of("old-b"));
+    let old_log = match frame_all(&old_pair) {
+        Some(b) => b,
+        None => Vec::new(),
+    };
+    let old_back = recover(old_log.as_slice());
+    say(
+        &mut out,
+        &mut fails,
+        old_back.stopped == Stopped::Clean
+            && old_back.records.len() == 2
+            && same(old_back.records[0].as_slice(), "old-a".as_bytes())
+            && same(old_back.records[1].as_slice(), "old-b".as_bytes())
+            && old_back.good_bytes == old_log.len(),
+        "  a log of plain records, as 0.1.0 wrote, reads as before",
+    );
+
+    // A one-record batch is a plain record, byte for byte.
+    let mut lone: Vec<Vec<u8>> = Vec::new();
+    lone.push(bytes_of("only"));
+    let lone_ok = match (frame_batch(&lone), frame("only".as_bytes())) {
+        (Some(a), Some(b)) => same(a.as_slice(), b.as_slice()),
+        _ => false,
+    };
+    say(&mut out, &mut fails, lone_ok, "  a one-record batch is framed as a plain record");
+
+    // A 0.1.0 reader meets a batch frame's length field, sees a length past
+    // MAX_RECORD, and stops with TooLong: it refuses the batch, never half-reads it.
+    let field = ((whole[batch_start] as u32) << 24)
+        | ((whole[batch_start + 1] as u32) << 16)
+        | ((whole[batch_start + 2] as u32) << 8)
+        | (whole[batch_start + 3] as u32);
+    say(
+        &mut out,
+        &mut fails,
+        (field & BATCH_FLAG) != 0 && (field as usize) > MAX_RECORD,
+        "  a batch frame's length field reads as past the maximum to a 0.1.0 reader",
+    );
+
+    // ---- damaged batches ---------------------------------------------------
+    put(&mut out, "
+damaged batches
+");
+
+    // A batch frame whose own CRC matches but whose insides are not whole
+    // frames cannot come from a crash. It is corruption, and none of it is kept.
+    let short_inner = match frame_all(&old_pair) {
+        Some(b) => b,
+        None => Vec::new(),
+    };
+    let mut inner: Vec<u8> = Vec::new();
+    let mut s1: usize = 0;
+    while s1 < short_inner.len() - 1 {
+        inner.push(short_inner[s1]);
+        s1 += 1;
+    }
+    let mut forged: Vec<u8> = Vec::new();
+    let flen = (inner.len() as u32) | BATCH_FLAG;
+    let fcrc = crc32c(inner.as_slice());
+    forged.push((flen >> 24) as u8);
+    forged.push((flen >> 16) as u8);
+    forged.push((flen >> 8) as u8);
+    forged.push(flen as u8);
+    forged.push((fcrc >> 24) as u8);
+    forged.push((fcrc >> 16) as u8);
+    forged.push((fcrc >> 8) as u8);
+    forged.push(fcrc as u8);
+    let mut s2: usize = 0;
+    while s2 < inner.len() {
+        forged.push(inner[s2]);
+        s2 += 1;
+    }
+    let forged_back = recover(forged.as_slice());
+    say(
+        &mut out,
+        &mut fails,
+        forged_back.stopped == Stopped::Corrupt
+            && forged_back.records.len() == 0
+            && forged_back.good_bytes == 0,
+        "  a batch whose insides do not parse is corruption, and none of it is kept",
+    );
+
+    // A flipped bit inside a batch is caught by the batch's CRC.
+    let mut flipped: Vec<u8> = Vec::new();
+    let mut s3: usize = 0;
+    while s3 < whole.len() {
+        flipped.push(whole[s3]);
+        s3 += 1;
+    }
+    flipped[whole.len() - 3] = flipped[whole.len() - 3] ^ 0x01;
+    let flipped_back = recover(flipped.as_slice());
+    say(
+        &mut out,
+        &mut fails,
+        flipped_back.stopped == Stopped::Corrupt
+            && flipped_back.records.len() == 1
+            && flipped_back.good_bytes == batch_start,
+        "  a flipped bit inside a batch is corruption, and none of the batch is kept",
+    );
+
+    // A batch is bounded like a record: two payloads that are each allowed
+    // alone are refused together when the framed batch passes MAX_RECORD.
+    let mut big: Vec<Vec<u8>> = Vec::new();
+    let mut half: Vec<u8> = Vec::new();
+    let mut s4: usize = 0;
+    while s4 < MAX_RECORD / 2 {
+        half.push(0x5a);
+        s4 += 1;
+    }
+    big.push(half.clone());
+    big.push(half);
+    say(
+        &mut out,
+        &mut fails,
+        frame_batch(&big).is_none(),
+        "  a batch past MAX_RECORD once framed is refused, not split",
     );
 
     if fails == 0 {

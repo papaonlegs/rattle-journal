@@ -26,7 +26,7 @@ Four things, and implementations routinely miss the fourth:
 ## Use
 
 ```starlark
-bazel_dep(name = "rattle_journal", version = "0.1.0")
+bazel_dep(name = "rattle_journal", version = "0.2.0")
 ```
 
 ```rattle
@@ -35,7 +35,8 @@ use rattle_journal::{append, append_all, read_log, truncate_to, checkpoint};
 // One record, durable when this returns.
 append("/var/lib/app/audit.log", record)?;
 
-// Several records under a single fsync: all of them or none.
+// Several records as one batch frame, under a single fsync: after a crash,
+// all of them or none.
 append_all("/var/lib/app/audit.log", &records)?;
 
 // At startup.
@@ -52,7 +53,8 @@ if state.stopped != Stopped::Clean {
 // Pure, #[total]
 pub fn crc32c(data: &[u8]) -> u32
 pub fn frame(payload: &[u8]) -> Option<Vec<u8>>
-pub fn frame_all(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>>
+pub fn frame_all(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>>    // plain records; not crash-atomic
+pub fn frame_batch(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>>  // one batch frame; crash-atomic
 pub fn recover(log: &[u8]) -> Recovered
 pub fn stopped_name(s: &Stopped) -> &'static str
 
@@ -66,16 +68,47 @@ pub fn checkpoint(snapshot: &str, scratch: &str, log: &str, dir: &str, bytes: &[
 pub fn sync_dir(dir: &str) -> io::Result<()>
 pub fn lock_exclusive(path: &str) -> io::Result<File>
 
+pub const HEADER_LEN: usize = 8;
+pub const MAX_RECORD: usize = 16 * 1024 * 1024;
+pub const BATCH_FLAG: u32 = 0x8000_0000;
+
 pub enum Stopped { Clean, TornTail, Corrupt, TooLong }
 pub struct Recovered { records: Vec<Vec<u8>>, good_bytes: usize, stopped: Stopped }
 ```
 
 ## Decisions worth knowing about
 
-**Transactions come free.** `append_all` puts several records behind one fsync.
-A reader stops at the first incomplete frame, so a batch is either entirely
-present or entirely absent — which means a change spanning two tables cannot be
-observed half-applied. No transaction manager, no locking protocol.
+**A batch is one frame.** `append_all` writes its records as a single *batch
+frame*: one length, one CRC, and a payload that is the records' own frames back
+to back. `recover` hands them back as ordinary records, so callers see exactly
+the payloads they appended. Because the whole batch sits under one length and
+one CRC, a crash that persists part of it leaves a torn tail that recovery drops
+entire, and `good_bytes` points before the batch — a change spanning two tables
+cannot be observed half-applied. The test suite cuts a three-record batch at
+every byte to check this.
+
+Versions before 0.2.0 claimed this without delivering it. They framed each
+record separately behind one `write_all` and one `sync_all`; a crash can persist
+any prefix of that write, and the reader keeps every whole record before a torn
+one, so a batch could come back half-applied.
+
+A batch frame is marked by the top bit of its length field (`BATCH_FLAG`).
+Lengths never exceed `MAX_RECORD`, so that bit was never set by an older
+version: **every log 0.1.0 wrote reads the same under 0.2.0.** The other
+direction does not hold. A 0.1.0 reader meeting a batch frame sees a length past
+the maximum and stops with `TooLong` — it refuses the batch rather than
+half-reading it, but it cannot read past it. A one-record `append_all` is
+written as a plain record, which any version reads.
+
+A batch is bounded like a record: the framed batch, eight header bytes per
+record included, must fit in `MAX_RECORD`, or `append_all` returns
+`InvalidInput`. A batch frame whose CRC matches but whose insides are not whole
+frames cannot come from a crash, so it is `Corrupt`, and none of it is kept.
+
+`frame_all` still produces plain records back to back. That is right for a file
+written whole and published with `write_atomically`, such as a snapshot, and
+wrong for appending a batch to a live log; use `frame_batch` (or `append_all`)
+for that.
 
 **A torn tail stops the read; it does not skip.** If a record is unreadable, the
 records after it cannot be known to belong to the same history. Skipping would
@@ -105,9 +138,10 @@ allocation.
 
 ## What is proven, and what is only tested
 
-**Proven** (`#[total]` on every pure function): framing, CRC-32C and `recover`
-terminate and cannot panic on any input. For a parser whose job is reading the
-tail of a file that a crash truncated, that is the property worth having — and
+**Proven** (`#[total]` on every pure function): framing, batch framing, CRC-32C
+and `recover`, batch unpacking included, terminate and cannot panic on any
+input. For a parser whose job is reading the tail of a file that a crash
+truncated, that is the property worth having — and
 the compiler found two real defects while discharging it, both in code that had
 looked fine:
 
@@ -119,7 +153,7 @@ because a syscall may block, so those functions are `#[unconfined]` and their
 correctness rests on the kernel honouring fsync. Nothing in this crate is a
 crash-consistency theorem.
 
-**Tested:** 24 cases, self-checking, exits non-zero on failure.
+**Tested:** 33 cases, self-checking, exits non-zero on failure.
 
 ```bash
 bazel run //tests/cases:cases -- /tmp/journal-test
@@ -131,8 +165,11 @@ bazel run //tests/cases:cases -- /tmp/journal-test
 | Framing | header size, round-trip, empty log |
 | **Crash simulation** | a cut mid-record keeps every earlier record; a cut inside a header; `good_bytes` lands just past the last whole record; a flipped bit reads as `Corrupt` not `TornTail`; a 4 GiB length is refused not allocated; 512 bytes of noise yield nothing |
 | On disk | append order, a missing log is empty rather than an error, batched append, atomic replace over an existing file with no scratch left behind, checkpoint, and — **the one that matters** — that truncating a torn tail lets later appends be read instead of silently discarded |
+| **Batch atomicity** | a cut at *every byte* inside a three-record `append_all` batch leaves none of it, with `good_bytes` before the batch; the whole batch reads back in order; a record appended after a batch reads after it |
+| Compatibility | a log of plain records as 0.1.0 wrote reads as before; a one-record batch is byte-for-byte a plain record; a batch frame's length field reads as past the maximum to a 0.1.0 reader |
+| Damaged batches | a CRC-valid batch whose insides do not parse is `Corrupt` and keeps nothing; a flipped bit inside a batch is `Corrupt` and keeps nothing of it; a batch past `MAX_RECORD` once framed is refused |
 
-That last case is the subtle one. Leave a torn tail in place and the next append
+The torn-tail repair is the subtle case. Leave a torn tail in place and the next append
 writes a perfectly good record straight after a partial frame; every future read
 then stops at the partial frame and never sees anything written afterwards. The
 data is on disk and permanently invisible.
