@@ -26,7 +26,7 @@ Four things, and implementations routinely miss the fourth:
 ## Use
 
 ```starlark
-bazel_dep(name = "rattle_journal", version = "0.2.0")
+bazel_dep(name = "rattle_journal", version = "0.2.1")
 ```
 
 ```rattle
@@ -168,6 +168,19 @@ bazel run //tests/cases:cases -- /tmp/journal-test
 | **Batch atomicity** | a cut at *every byte* inside a three-record `append_all` batch leaves none of it, with `good_bytes` before the batch; the whole batch reads back in order; a record appended after a batch reads after it |
 | Compatibility | a log of plain records as 0.1.0 wrote reads as before; a one-record batch is byte-for-byte a plain record; a batch frame's length field reads as past the maximum to a 0.1.0 reader |
 | Damaged batches | a CRC-valid batch whose insides do not parse is `Corrupt` and keeps nothing; a flipped bit inside a batch is `Corrupt` and keeps nothing of it; a batch past `MAX_RECORD` once framed is refused |
+
+The harness is plain Rattle (since 0.2.1). Every check over bytes in memory
+(CRC, framing, the crash simulations, the cut at every byte of a batch,
+compatibility, damaged batches) is a `#[total]` function, so the build proves
+those checks can't panic or hang. The on-disk cases need IO and are
+`#[unconfined] #[partial]`, like `main`; an IO error is reported as a failed
+case. These planted bugs were each caught (exit 1) and then reverted:
+
+- `append_all` writing plain frames (`frame_all`) instead of one batch frame,
+  which is the 0.1.0 behaviour: 4 cases fail, starting with the cut at every
+  byte;
+- `recover` calling a checksum mismatch a torn tail: both flipped-bit cases
+  fail.
 
 The torn-tail repair is the subtle case. Leave a torn tail in place and the next append
 writes a perfectly good record straight after a partial frame; every future read

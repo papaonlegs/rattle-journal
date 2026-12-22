@@ -3,7 +3,14 @@
 //! The cases that matter are the crash simulations: a journal that round-trips
 //! cleanly proves almost nothing, because the whole point is what survives a
 //! power cut in the middle of a write.
-#![dialect(Rust)]
+//!
+//! Plain Rattle, not the Rust dialect. Every check over bytes in memory (CRC,
+//! framing, the crash simulations, the cut at every byte of a batch,
+//! compatibility, damaged batches) is a `#[total]` function, so the build
+//! proves those checks can't panic or hang. The on-disk cases need IO, so they
+//! and `main` are `#[unconfined] #[partial]`. An IO error is reported as a
+//! failed case instead of ending the run with nothing printed.
+#![targets("x86_64-linux")]
 
 use std::env;
 use std::fs;
@@ -13,44 +20,42 @@ use std::string::String;
 use std::vec::Vec;
 
 use rattle_journal::{
-    BATCH_FLAG, MAX_RECORD, Stopped, append, append_all, checkpoint, crc32c, frame, frame_all,
-    frame_batch, read_log, recover, truncate_to, write_atomically,
+    BATCH_FLAG, MAX_RECORD, Recovered, Stopped, append, append_all, checkpoint, crc32c, frame,
+    frame_all, frame_batch, read_log, recover, truncate_to, write_atomically,
 };
 
+#[total]
 fn put(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        out.push(b[i]);
-        i += 1;
-    }
+    out.extend_from_slice(s.as_bytes());
 }
 
+#[total]
 fn put_num(out: &mut Vec<u8>, n: usize) {
+    // A usize has at most 20 digits.
     let mut digits: Vec<u8> = Vec::new();
     let mut v = n;
-    loop {
-        digits.push(b'0' + (v % 10) as u8);
-        v /= 10;
-        if v == 0 {
-            break;
+    for _ in 0..20 {
+        if v > 0 || digits.is_empty() {
+            digits.push(b'0'.wrapping_add((v % 10) as u8));
+            v = v / 10;
         }
     }
-    while digits.len() > 0 {
-        out.push(digits[digits.len() - 1]);
-        digits.pop();
+    for d in digits.iter().rev() {
+        out.push(*d);
     }
 }
 
+#[total]
 fn say(out: &mut Vec<u8>, fails: &mut u32, ok: bool, label: &str) {
     put(out, if ok { "ok   " } else { "FAIL " });
     put(out, label);
     out.push(b'\n');
     if !ok {
-        *fails += 1;
+        *fails = fails.saturating_add(1);
     }
 }
 
+#[total]
 fn join(a: &str, b: &str) -> String {
     let mut s = String::new();
     s.push_str(a);
@@ -59,97 +64,104 @@ fn join(a: &str, b: &str) -> String {
     s
 }
 
+#[total]
 fn bytes_of(s: &str) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        v.push(b[i]);
-        i += 1;
-    }
+    v.extend_from_slice(s.as_bytes());
     v
 }
 
-fn same(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+/// Whether record `i` is exactly `want`.
+#[total]
+fn record_is(r: &Recovered, i: usize, want: &str) -> bool {
+    match r.records.get(i) {
+        Some(rec) => rec.as_slice() == want.as_bytes(),
+        None => false,
     }
-    let mut i: usize = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
-fn main() -> io::Result<ExitCode> {
+/// The first `n` bytes of `v` (all of it if shorter).
+#[total]
+fn prefix(v: &[u8], n: usize) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    let mut fails: u32 = 0;
+    match v.get(..n) {
+        Some(p) => out.extend_from_slice(p),
+        None => out.extend_from_slice(v),
+    }
+    out
+}
 
-    let args: Vec<String> = env::args().collect();
-    let dir = if args.len() > 1 {
-        args[1].clone()
-    } else {
-        String::from("/tmp/journal-test")
-    };
-    fs::create_dir_all(dir.as_str())?;
+/// `v` with byte `at` XORed by `mask` (unchanged if `at` is past the end).
+#[total]
+fn flip(v: &[u8], at: usize, mask: u8) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(v);
+    match out.get_mut(at) {
+        Some(b) => *b = *b ^ mask,
+        None => {}
+    }
+    out
+}
 
-    // ---- CRC-32C ---------------------------------------------------------
-    put(&mut out, "CRC-32C (Castagnoli)\n");
-    say(&mut out, &mut fails, crc32c("".as_bytes()) == 0, "  crc32c(\"\") == 0");
+#[total]
+fn check_crc(out: &mut Vec<u8>, fails: &mut u32) {
+    put(out, "CRC-32C (Castagnoli)\n");
+    say(out, fails, crc32c("".as_bytes()) == 0, "  crc32c(\"\") == 0");
     // The standard check value every CRC-32C implementation is measured against.
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         crc32c("123456789".as_bytes()) == 0xe3069283,
         "  crc32c(\"123456789\") == 0xe3069283, the standard check value",
     );
     // Distinct from the IEEE polynomial gzip uses, which would give 0xcbf43926.
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         crc32c("123456789".as_bytes()) != 0xcbf43926,
         "  and is not the IEEE polynomial",
     );
+}
 
-    // ---- framing ---------------------------------------------------------
-    put(&mut out, "\nframing\n");
+#[total]
+fn check_framing(out: &mut Vec<u8>, fails: &mut u32) {
+    put(out, "\nframing\n");
     let one = bytes_of("first record");
     let framed = frame(one.as_slice());
-    let framed_ok = match framed {
-        Some(ref f) => f.len() == one.len() + 8,
+    let framed_ok = match &framed {
+        Some(f) => f.len() == one.len().saturating_add(8),
         None => false,
     };
-    say(&mut out, &mut fails, framed_ok, "  a frame is the payload plus eight header bytes");
+    say(out, fails, framed_ok, "  a frame is the payload plus eight header bytes");
 
-    match framed {
-        Some(ref f) => {
+    match &framed {
+        Some(f) => {
             let back = recover(f.as_slice());
             say(
-                &mut out,
-                &mut fails,
+                out,
+                fails,
                 back.records.len() == 1
-                    && same(back.records[0].as_slice(), one.as_slice())
+                    && record_is(&back, 0, "first record")
                     && back.stopped == Stopped::Clean,
                 "  round-trips, and reports a clean log",
             );
         }
-        None => say(&mut out, &mut fails, false, "  round-trips"),
+        None => say(out, fails, false, "  round-trips"),
     }
 
     let empty: [u8; 0] = [];
     let nothing = recover(&empty);
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         nothing.records.len() == 0 && nothing.stopped == Stopped::Clean,
         "  an empty log is clean and has no records",
     );
+}
 
-    // ---- crash simulation: the point of the whole thing -------------------
-    put(&mut out, "\ncrash simulation\n");
+#[total]
+fn check_crash(out: &mut Vec<u8>, fails: &mut u32) {
+    put(out, "\ncrash simulation\n");
 
     let mut two: Vec<Vec<u8>> = Vec::new();
     two.push(bytes_of("alpha"));
@@ -160,102 +172,85 @@ fn main() -> io::Result<ExitCode> {
     };
 
     // A crash partway through the second record. The first must survive whole.
-    let mut cut: usize = batch.len() - 2;
-    let mut torn: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < cut {
-        torn.push(batch[i]);
-        i += 1;
-    }
+    let torn = prefix(batch.as_slice(), batch.len().saturating_sub(2));
     let after_crash = recover(torn.as_slice());
     say(
-        &mut out,
-        &mut fails,
-        after_crash.records.len() == 1 && same(after_crash.records[0].as_slice(), "alpha".as_bytes()),
+        out,
+        fails,
+        after_crash.records.len() == 1 && record_is(&after_crash, 0, "alpha"),
         "  a crash mid-record keeps every earlier record",
     );
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         after_crash.stopped == Stopped::TornTail,
         "  and reports a torn tail, not corruption",
     );
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         after_crash.good_bytes == 5 + 8,
         "  good_bytes points just past the last whole record",
     );
 
     // A crash inside the header itself.
-    let mut stub: Vec<u8> = Vec::new();
-    let mut h: usize = 0;
-    while h < 5 {
-        stub.push(batch[h]);
-        h += 1;
-    }
+    let stub = prefix(batch.as_slice(), 5);
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         recover(stub.as_slice()).stopped == Stopped::TornTail,
         "  a crash inside a header is a torn tail too",
     );
 
     // Bit rot in a record body is corruption, and must be told apart from a
     // torn tail --- one is expected after a power cut, the other is not.
-    let mut rotted: Vec<u8> = Vec::new();
-    let mut r: usize = 0;
-    while r < batch.len() {
-        rotted.push(batch[r]);
-        r += 1;
-    }
-    rotted[9] = rotted[9] ^ 0x20;
+    let rotted = flip(batch.as_slice(), 9, 0x20);
     let bad = recover(rotted.as_slice());
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         bad.stopped == Stopped::Corrupt,
         "  a flipped bit in a payload is reported as corruption",
     );
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         bad.records.len() == 0,
         "  and nothing after it is returned, rather than a hole presented as history",
     );
 
     // An absurd length field, which without a cap is a 4 GiB allocation.
-    let mut huge: [u8; 12] = [0; 12];
-    huge[0] = 0xff;
-    huge[1] = 0xff;
-    huge[2] = 0xff;
-    huge[3] = 0xff;
+    let huge: [u8; 12] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         recover(&huge).stopped == Stopped::TooLong,
         "  a length past the maximum is refused, not allocated",
     );
 
-    // Random bytes must not yield records.
-    let mut noise: [u8; 512] = [0; 512];
-    let mut n: usize = 0;
-    while n < 512 {
-        noise[n] = ((n * 37 + 11) & 0xff) as u8;
-        n += 1;
+    // Random bytes must not yield records. Byte n is (n * 37 + 11) mod 256.
+    let mut noise: Vec<u8> = Vec::new();
+    let mut b: u8 = 11;
+    for _ in 0..512 {
+        noise.push(b);
+        b = b.wrapping_add(37);
     }
     say(
-        &mut out,
-        &mut fails,
-        recover(&noise).records.len() == 0,
+        out,
+        fails,
+        recover(noise.as_slice()).records.len() == 0,
         "  512 bytes of noise yield no records",
     );
+}
 
-    // ---- real files ------------------------------------------------------
-    put(&mut out, "\non disk\n");
-    let log = join(dir.as_str(), "audit.log");
-    let snap = join(dir.as_str(), "audit.snap");
-    let scratch = join(dir.as_str(), "audit.snap.new");
+/// The on-disk cases. Any IO error ends this group, and `main` reports it.
+#[unconfined]
+#[partial]
+fn check_disk(out: &mut Vec<u8>, fails: &mut u32, dir: &str) -> io::Result<()> {
+    put(out, "\non disk\n");
+    let log = join(dir, "audit.log");
+    let snap = join(dir, "audit.snap");
+    let scratch = join(dir, "audit.snap.new");
     let _ = fs::remove_file(log.as_str());
     let _ = fs::remove_file(snap.as_str());
 
@@ -263,20 +258,18 @@ fn main() -> io::Result<ExitCode> {
     append(log.as_str(), "two".as_bytes())?;
     let read_back = read_log(log.as_str())?;
     say(
-        &mut out,
-        &mut fails,
-        read_back.records.len() == 2
-            && same(read_back.records[0].as_slice(), "one".as_bytes())
-            && same(read_back.records[1].as_slice(), "two".as_bytes()),
+        out,
+        fails,
+        read_back.records.len() == 2 && record_is(&read_back, 0, "one") && record_is(&read_back, 1, "two"),
         "  appends are read back in order",
     );
 
     // Reading a log that does not exist is an empty log, not an error: that is
     // the state before anything has been written.
-    let absent = read_log(join(dir.as_str(), "nope.log").as_str())?;
+    let absent = read_log(join(dir, "nope.log").as_str())?;
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         absent.records.len() == 0 && absent.stopped == Stopped::Clean,
         "  a missing log is empty, not an error",
     );
@@ -287,53 +280,34 @@ fn main() -> io::Result<ExitCode> {
     pair.push(bytes_of("tx-b"));
     append_all(log.as_str(), &pair)?;
     let four = read_log(log.as_str())?;
-    say(
-        &mut out,
-        &mut fails,
-        four.records.len() == 4,
-        "  a batch appends every record in it",
-    );
+    say(out, fails, four.records.len() == 4, "  a batch appends every record in it");
 
     // Atomic replace over an existing file.
-    write_atomically(snap.as_str(), scratch.as_str(), dir.as_str(), "first snapshot".as_bytes())?;
-    write_atomically(snap.as_str(), scratch.as_str(), dir.as_str(), "second snapshot".as_bytes())?;
+    write_atomically(snap.as_str(), scratch.as_str(), dir, "first snapshot".as_bytes())?;
+    write_atomically(snap.as_str(), scratch.as_str(), dir, "second snapshot".as_bytes())?;
     let snapped = fs::read(snap.as_str())?;
     say(
-        &mut out,
-        &mut fails,
-        same(snapped.as_slice(), "second snapshot".as_bytes()),
+        out,
+        fails,
+        snapped.as_slice() == "second snapshot".as_bytes(),
         "  a snapshot replaces an existing file atomically",
     );
     say(
-        &mut out,
-        &mut fails,
-        match fs::metadata(scratch.as_str()) {
-            Ok(_) => false,
-            Err(_) => true,
-        },
+        out,
+        fails,
+        fs::metadata(scratch.as_str()).is_err(),
         "  and leaves no scratch file behind",
     );
 
     // Checkpoint: snapshot, then empty the log.
-    checkpoint(
-        snap.as_str(),
-        scratch.as_str(),
-        log.as_str(),
-        dir.as_str(),
-        "checkpointed".as_bytes(),
-    )?;
+    checkpoint(snap.as_str(), scratch.as_str(), log.as_str(), dir, "checkpointed".as_bytes())?;
     let after = read_log(log.as_str())?;
-    say(
-        &mut out,
-        &mut fails,
-        after.records.len() == 0,
-        "  a checkpoint empties the log",
-    );
+    say(out, fails, after.records.len() == 0, "  a checkpoint empties the log");
     let kept = fs::read(snap.as_str())?;
     say(
-        &mut out,
-        &mut fails,
-        same(kept.as_slice(), "checkpointed".as_bytes()),
+        out,
+        fails,
+        kept.as_slice() == "checkpointed".as_bytes(),
         "  and the snapshot holds what was checkpointed",
     );
 
@@ -343,13 +317,7 @@ fn main() -> io::Result<ExitCode> {
     let _ = fs::remove_file(log.as_str());
     append(log.as_str(), "keep".as_bytes())?;
     {
-        let mut raw = fs::read(log.as_str())?;
-        let mut partial: Vec<u8> = Vec::new();
-        let mut p: usize = 0;
-        while p < raw.len() {
-            partial.push(raw[p]);
-            p += 1;
-        }
+        let mut partial = fs::read(log.as_str())?;
         partial.push(0);
         partial.push(0);
         partial.push(0);
@@ -358,8 +326,8 @@ fn main() -> io::Result<ExitCode> {
     }
     let damaged = read_log(log.as_str())?;
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         damaged.stopped == Stopped::TornTail && damaged.records.len() == 1,
         "  a torn tail on disk is detected",
     );
@@ -367,120 +335,134 @@ fn main() -> io::Result<ExitCode> {
     append(log.as_str(), "added after repair".as_bytes())?;
     let repaired = read_log(log.as_str())?;
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         repaired.stopped == Stopped::Clean
             && repaired.records.len() == 2
-            && same(repaired.records[1].as_slice(), "added after repair".as_bytes()),
+            && record_is(&repaired, 1, "added after repair"),
         "  truncating it lets later appends be read, instead of being lost",
     );
+    Ok(())
+}
 
-    // ---- batch atomicity under a crash -------------------------------------
-    // `append_all` promises all-or-nothing. A crash can persist any prefix of
-    // the write, so cut the log at every byte inside the batch and check that
-    // recovery returns either none of the batch or all of it, never a part.
-    put(&mut out, "\nbatch atomicity\n");
-    let _ = fs::remove_file(log.as_str());
-    append(log.as_str(), "before".as_bytes())?;
-    let batch_start = fs::read(log.as_str())?.len();
+/// Writes one plain record and then a three-record batch with `append_all`.
+/// Returns the whole log and the offset the batch starts at.
+#[unconfined]
+#[partial]
+fn write_batch_log(log: &str) -> io::Result<(Vec<u8>, usize)> {
+    let _ = fs::remove_file(log);
+    append(log, "before".as_bytes())?;
+    let batch_start = fs::read(log)?.len();
     let mut trio: Vec<Vec<u8>> = Vec::new();
     trio.push(bytes_of("debit account 7"));
     trio.push(bytes_of("credit account 9"));
     trio.push(bytes_of("ledger entry 42"));
-    append_all(log.as_str(), &trio)?;
-    let whole = fs::read(log.as_str())?;
+    append_all(log, &trio)?;
+    let whole = fs::read(log)?;
+    Ok((whole, batch_start))
+}
 
+/// `append_all` promises all-or-nothing. A crash can persist any prefix of the
+/// write, so cut the log at every byte inside the batch and check that recovery
+/// returns either none of the batch or all of it, never a part.
+#[total]
+fn check_cuts(out: &mut Vec<u8>, fails: &mut u32, whole: &[u8], batch_start: usize) {
     let mut half_applied: usize = 0;
     let mut bad_good_bytes: usize = 0;
     let mut first_bad: usize = 0;
-    let mut c: usize = batch_start + 1;
-    while c < whole.len() {
-        let mut prefix: Vec<u8> = Vec::new();
-        let mut q: usize = 0;
-        while q < c {
-            prefix.push(whole[q]);
-            q += 1;
-        }
-        let got = recover(prefix.as_slice());
+    for c in batch_start.saturating_add(1)..whole.len() {
+        let got = match whole.get(..c) {
+            Some(p) => recover(p),
+            None => recover(whole),
+        };
         if got.records.len() != 1 {
             if half_applied == 0 {
                 first_bad = c;
             }
-            half_applied += 1;
+            half_applied = half_applied.saturating_add(1);
         }
         if got.good_bytes != batch_start {
-            bad_good_bytes += 1;
+            bad_good_bytes = bad_good_bytes.saturating_add(1);
         }
-        c += 1;
     }
     if half_applied != 0 {
-        put(&mut out, "  (cuts that left part of the batch visible: ");
-        put_num(&mut out, half_applied);
-        put(&mut out, " of ");
-        put_num(&mut out, whole.len() - batch_start - 1);
-        put(&mut out, ", first at byte ");
-        put_num(&mut out, first_bad);
-        put(&mut out, ")\n");
+        put(out, "  (cuts that left part of the batch visible: ");
+        put_num(out, half_applied);
+        put(out, " of ");
+        put_num(out, whole.len().saturating_sub(batch_start).saturating_sub(1));
+        put(out, ", first at byte ");
+        put_num(out, first_bad);
+        put(out, ")\n");
     }
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         half_applied == 0,
         "  a cut at every byte inside a three-record batch leaves none of it",
     );
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         bad_good_bytes == 0,
         "  and good_bytes stops before the batch, so truncating removes all of it",
     );
-    let full = recover(whole.as_slice());
+    let full = recover(whole);
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         full.stopped == Stopped::Clean
             && full.records.len() == 4
-            && same(full.records[1].as_slice(), "debit account 7".as_bytes())
-            && same(full.records[2].as_slice(), "credit account 9".as_bytes())
-            && same(full.records[3].as_slice(), "ledger entry 42".as_bytes())
+            && record_is(&full, 1, "debit account 7")
+            && record_is(&full, 2, "credit account 9")
+            && record_is(&full, 3, "ledger entry 42")
             && full.good_bytes == whole.len(),
         "  the whole batch reads back as its records, in order",
     );
+}
 
-    // Appends after a batch are read after it.
-    append(log.as_str(), "after".as_bytes())?;
-    let five = read_log(log.as_str())?;
+/// Appends after a batch are read after it.
+#[unconfined]
+#[partial]
+fn check_after_batch(out: &mut Vec<u8>, fails: &mut u32, log: &str) -> io::Result<()> {
+    append(log, "after".as_bytes())?;
+    let five = read_log(log)?;
     say(
-        &mut out,
-        &mut fails,
-        five.stopped == Stopped::Clean
-            && five.records.len() == 5
-            && same(five.records[4].as_slice(), "after".as_bytes()),
+        out,
+        fails,
+        five.stopped == Stopped::Clean && five.records.len() == 5 && record_is(&five, 4, "after"),
         "  a record appended after a batch is read after it",
     );
+    Ok(())
+}
 
-    // ---- compatibility with logs written by 0.1.0 -------------------------
-    put(&mut out, "
-compatibility
-");
+#[total]
+fn old_pair() -> Vec<Vec<u8>> {
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    v.push(bytes_of("old-a"));
+    v.push(bytes_of("old-b"));
+    v
+}
+
+/// Compatibility with logs written by 0.1.0. `whole` and `batch_start` are the
+/// batch log from `write_batch_log`.
+#[total]
+fn check_compat(out: &mut Vec<u8>, fails: &mut u32, whole: &[u8], batch_start: usize) {
+    put(out, "\ncompatibility\n");
 
     // 0.1.0's append_all wrote plain frames back to back, which is what
     // frame_all still produces. Such a log must read exactly as it did.
-    let mut old_pair: Vec<Vec<u8>> = Vec::new();
-    old_pair.push(bytes_of("old-a"));
-    old_pair.push(bytes_of("old-b"));
-    let old_log = match frame_all(&old_pair) {
+    let old_log = match frame_all(&old_pair()) {
         Some(b) => b,
         None => Vec::new(),
     };
     let old_back = recover(old_log.as_slice());
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         old_back.stopped == Stopped::Clean
             && old_back.records.len() == 2
-            && same(old_back.records[0].as_slice(), "old-a".as_bytes())
-            && same(old_back.records[1].as_slice(), "old-b".as_bytes())
+            && record_is(&old_back, 0, "old-a")
+            && record_is(&old_back, 1, "old-b")
             && old_back.good_bytes == old_log.len(),
         "  a log of plain records, as 0.1.0 wrote, reads as before",
     );
@@ -489,61 +471,55 @@ compatibility
     let mut lone: Vec<Vec<u8>> = Vec::new();
     lone.push(bytes_of("only"));
     let lone_ok = match (frame_batch(&lone), frame("only".as_bytes())) {
-        (Some(a), Some(b)) => same(a.as_slice(), b.as_slice()),
+        (Some(a), Some(b)) => a.as_slice() == b.as_slice(),
         _ => false,
     };
-    say(&mut out, &mut fails, lone_ok, "  a one-record batch is framed as a plain record");
+    say(out, fails, lone_ok, "  a one-record batch is framed as a plain record");
 
     // A 0.1.0 reader meets a batch frame's length field, sees a length past
     // MAX_RECORD, and stops with TooLong: it refuses the batch, never half-reads it.
-    let field = ((whole[batch_start] as u32) << 24)
-        | ((whole[batch_start + 1] as u32) << 16)
-        | ((whole[batch_start + 2] as u32) << 8)
-        | (whole[batch_start + 3] as u32);
+    let past_max = match whole.get(batch_start..) {
+        Some(rest) => match rest {
+            [a, b, c, d, ..] => {
+                let field = u32::from_be_bytes([*a, *b, *c, *d]);
+                (field & BATCH_FLAG) != 0 && (field as usize) > MAX_RECORD
+            }
+            _ => false,
+        },
+        None => false,
+    };
     say(
-        &mut out,
-        &mut fails,
-        (field & BATCH_FLAG) != 0 && (field as usize) > MAX_RECORD,
+        out,
+        fails,
+        past_max,
         "  a batch frame's length field reads as past the maximum to a 0.1.0 reader",
     );
+}
 
-    // ---- damaged batches ---------------------------------------------------
-    put(&mut out, "
-damaged batches
-");
+#[total]
+fn check_damaged(out: &mut Vec<u8>, fails: &mut u32, whole: &[u8], batch_start: usize) {
+    put(out, "\ndamaged batches\n");
 
     // A batch frame whose own CRC matches but whose insides are not whole
     // frames cannot come from a crash. It is corruption, and none of it is kept.
-    let short_inner = match frame_all(&old_pair) {
+    let short_inner = match frame_all(&old_pair()) {
         Some(b) => b,
         None => Vec::new(),
     };
-    let mut inner: Vec<u8> = Vec::new();
-    let mut s1: usize = 0;
-    while s1 < short_inner.len() - 1 {
-        inner.push(short_inner[s1]);
-        s1 += 1;
-    }
-    let mut forged: Vec<u8> = Vec::new();
-    let flen = (inner.len() as u32) | BATCH_FLAG;
+    let inner = prefix(short_inner.as_slice(), short_inner.len().saturating_sub(1));
+    let flen = match u32::try_from(inner.len()) {
+        Ok(n) => n | BATCH_FLAG,
+        Err(_) => BATCH_FLAG,
+    };
     let fcrc = crc32c(inner.as_slice());
-    forged.push((flen >> 24) as u8);
-    forged.push((flen >> 16) as u8);
-    forged.push((flen >> 8) as u8);
-    forged.push(flen as u8);
-    forged.push((fcrc >> 24) as u8);
-    forged.push((fcrc >> 16) as u8);
-    forged.push((fcrc >> 8) as u8);
-    forged.push(fcrc as u8);
-    let mut s2: usize = 0;
-    while s2 < inner.len() {
-        forged.push(inner[s2]);
-        s2 += 1;
-    }
+    let mut forged: Vec<u8> = Vec::new();
+    forged.extend_from_slice(&flen.to_be_bytes());
+    forged.extend_from_slice(&fcrc.to_be_bytes());
+    forged.extend_from_slice(inner.as_slice());
     let forged_back = recover(forged.as_slice());
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         forged_back.stopped == Stopped::Corrupt
             && forged_back.records.len() == 0
             && forged_back.good_bytes == 0,
@@ -551,17 +527,11 @@ damaged batches
     );
 
     // A flipped bit inside a batch is caught by the batch's CRC.
-    let mut flipped: Vec<u8> = Vec::new();
-    let mut s3: usize = 0;
-    while s3 < whole.len() {
-        flipped.push(whole[s3]);
-        s3 += 1;
-    }
-    flipped[whole.len() - 3] = flipped[whole.len() - 3] ^ 0x01;
+    let flipped = flip(whole, whole.len().saturating_sub(3), 0x01);
     let flipped_back = recover(flipped.as_slice());
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         flipped_back.stopped == Stopped::Corrupt
             && flipped_back.records.len() == 1
             && flipped_back.good_bytes == batch_start,
@@ -570,31 +540,60 @@ damaged batches
 
     // A batch is bounded like a record: two payloads that are each allowed
     // alone are refused together when the framed batch passes MAX_RECORD.
-    let mut big: Vec<Vec<u8>> = Vec::new();
     let mut half: Vec<u8> = Vec::new();
-    let mut s4: usize = 0;
-    while s4 < MAX_RECORD / 2 {
+    for _ in 0..MAX_RECORD / 2 {
         half.push(0x5a);
-        s4 += 1;
     }
+    let mut big: Vec<Vec<u8>> = Vec::new();
     big.push(half.clone());
     big.push(half);
     say(
-        &mut out,
-        &mut fails,
+        out,
+        fails,
         frame_batch(&big).is_none(),
         "  a batch past MAX_RECORD once framed is refused, not split",
     );
+}
+
+#[unconfined]
+#[partial]
+fn main() -> ExitCode {
+    let mut out: Vec<u8> = Vec::new();
+    let mut fails: u32 = 0;
+
+    let args: Vec<String> = env::args().collect();
+    let dir = match args.get(1) {
+        Some(d) => d.clone(),
+        None => String::from("/tmp/journal-test"),
+    };
+    let _ = fs::create_dir_all(dir.as_str());
+
+    check_crc(&mut out, &mut fails);
+    check_framing(&mut out, &mut fails);
+    check_crash(&mut out, &mut fails);
+    if check_disk(&mut out, &mut fails, dir.as_str()).is_err() {
+        say(&mut out, &mut fails, false, "  an IO error ended the on-disk cases");
+    }
+
+    put(&mut out, "\nbatch atomicity\n");
+    let log = join(dir.as_str(), "audit.log");
+    match write_batch_log(log.as_str()) {
+        Ok((whole, batch_start)) => {
+            check_cuts(&mut out, &mut fails, whole.as_slice(), batch_start);
+            if check_after_batch(&mut out, &mut fails, log.as_str()).is_err() {
+                say(&mut out, &mut fails, false, "  an IO error ended the batch cases");
+            }
+            check_compat(&mut out, &mut fails, whole.as_slice(), batch_start);
+            check_damaged(&mut out, &mut fails, whole.as_slice(), batch_start);
+        }
+        Err(_) => say(&mut out, &mut fails, false, "  an IO error: could not write the batch log"),
+    }
 
     if fails == 0 {
         put(&mut out, "\nPASS --- every case behaved as expected.\n");
     } else {
         put(&mut out, "\nFAILED\n");
     }
-    io::stdout().write_all(out.as_slice())?;
-    Ok(if fails == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    let _ = io::stdout().write_all(out.as_slice());
+    if fails == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
