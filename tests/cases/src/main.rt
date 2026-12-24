@@ -15,6 +15,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
 use std::string::String;
 use std::vec::Vec;
@@ -261,7 +262,25 @@ fn check_reading(out: &mut Vec<u8>, fails: &mut u32, dir: &str) -> io::Result<()
         read_log(through.as_str()).is_err(),
         "  a log that can't be opened is an error, not an empty log",
     );
-    say(out, fails, read_log(dir).is_err(), "  and so is one that can't be read");
+    say(out, fails, read_log(dir).is_err(), "  and so is a folder in its place");
+    // Opens, but reading it from the start is an IO error, for root too.
+    say(
+        out,
+        fails,
+        read_log("/proc/self/mem").is_err() && read_from("/proc/self/mem", 0).is_err(),
+        "  and one that opens but can't be read",
+    );
+    fs::set_permissions(log.as_str(), fs::Permissions::from_mode(0))?;
+    if fs::read(log.as_str()).is_ok() {
+        put(out, "skip   no permission: this user may read everything (root)\n");
+    } else {
+        let denied = match read_log(log.as_str()) {
+            Ok(_) => false,
+            Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+        };
+        say(out, fails, denied, "  and one this user may not read is PermissionDenied");
+    }
+    fs::set_permissions(log.as_str(), fs::Permissions::from_mode(0o644))?;
     let absent = join(dir, "nope.log");
     let missing = match read_from(absent.as_str(), 0) {
         Ok(_) => false,
