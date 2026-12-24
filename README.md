@@ -26,7 +26,7 @@ Four things, and implementations routinely miss the fourth:
 ## Use
 
 ```starlark
-bazel_dep(name = "rattle_journal", version = "0.2.1")
+bazel_dep(name = "rattle_journal", version = "0.3.0")
 ```
 
 ```rattle
@@ -61,7 +61,9 @@ pub fn stopped_name(s: &Stopped) -> &'static str
 // IO, #[unconfined]
 pub fn append(path: &str, payload: &[u8]) -> io::Result<()>
 pub fn append_all(path: &str, payloads: &Vec<Vec<u8>>) -> io::Result<()>
-pub fn read_log(path: &str) -> io::Result<Recovered>
+pub fn read_log(path: &str) -> io::Result<Recovered>                // a missing file is an empty log; any other failure is an error
+pub fn read_from(path: &str, from: usize) -> io::Result<Recovered>  // what was appended after an earlier read's good_bytes
+pub fn read_first(path: &str) -> io::Result<Option<Vec<u8>>>        // only the first record
 pub fn truncate_to(path: &str, good_bytes: usize) -> io::Result<()>
 pub fn write_atomically(path: &str, scratch: &str, dir: &str, bytes: &[u8]) -> io::Result<()>
 pub fn checkpoint(snapshot: &str, scratch: &str, log: &str, dir: &str, bytes: &[u8]) -> io::Result<()>
@@ -75,6 +77,26 @@ pub const BATCH_FLAG: u32 = 0x8000_0000;
 pub enum Stopped { Clean, TornTail, Corrupt, TooLong }
 pub struct Recovered { records: Vec<Vec<u8>>, good_bytes: usize, stopped: Stopped }
 ```
+
+## Changes in 0.3.0
+
+- **`read_log` no longer hides errors.** Before, any failure to open the file
+  (permissions, too many open files, a failing disk) came back as an empty log,
+  and a caller that then wrote a snapshot could replace good data with nothing.
+  Now only a missing file is an empty log. Everything else is an error. If you
+  use an earlier version, upgrade.
+- **Zero bytes at the end of a log are a torn tail.** Some filesystems can keep
+  a file's new length after a crash without its contents. Eight zero bytes used
+  to read as an empty record, so such a tail became made-up records. Empty
+  records are now written as a batch of one, which 0.2 can read too. The cost:
+  empty records at the very end of a log written by 0.1 or 0.2 are no longer
+  returned, because they look exactly the same. Empty records with anything
+  after them read as before.
+- `read_from` and `read_first` are new. CRC-32C uses a table; its values are
+  the same.
+
+Logs and snapshots written by 0.1 and 0.2 are read as they are, with that one
+exception.
 
 ## Decisions worth knowing about
 
@@ -153,7 +175,7 @@ because a syscall may block, so those functions are `#[unconfined]` and their
 correctness rests on the kernel honouring fsync. Nothing in this crate is a
 crash-consistency theorem.
 
-**Tested:** 33 cases, self-checking, exits non-zero on failure.
+**Tested:** 49 cases, self-checking, exits non-zero on failure.
 
 ```bash
 bazel run //tests/cases:cases -- /tmp/journal-test
@@ -161,9 +183,11 @@ bazel run //tests/cases:cases -- /tmp/journal-test
 
 | Group | What it checks |
 |---|---|
-| CRC-32C | `crc32c("")`, the standard check value `crc32c("123456789") == 0xe3069283`, and that it is *not* the IEEE polynomial gzip uses |
+| CRC-32C | `crc32c("")`, the standard check value `crc32c("123456789") == 0xe3069283`, that it is *not* the IEEE polynomial gzip uses, and that every table entry and every length from 0 to 256 bytes agrees with a bit-at-a-time version |
 | Framing | header size, round-trip, empty log |
 | **Crash simulation** | a cut mid-record keeps every earlier record; a cut inside a header; `good_bytes` lands just past the last whole record; a flipped bit reads as `Corrupt` not `TornTail`; a 4 GiB length is refused not allocated; 512 bytes of noise yield nothing |
+| Zero tails, empty records | 1 to 40 zero bytes after the last record are a torn tail; a log of only zeros has no records; empty records survive at the end of a log, in a batch and in `frame_all`; an empty record from 0.2 with a record after it reads as before |
+| Reading | a log that can't be opened, or can't be read, is an error; `read_from` returns only what was appended since, counts `good_bytes` from the start of the file, and refuses a file that has become shorter; `read_first` gives the first record, or `None` if it is damaged or cut |
 | On disk | append order, a missing log is empty rather than an error, batched append, atomic replace over an existing file with no scratch left behind, checkpoint, and — **the one that matters** — that truncating a torn tail lets later appends be read instead of silently discarded |
 | **Batch atomicity** | a cut at *every byte* inside a three-record `append_all` batch leaves none of it, with `good_bytes` before the batch; the whole batch reads back in order; a record appended after a batch reads after it |
 | Compatibility | a log of plain records as 0.1.0 wrote reads as before; a one-record batch is byte-for-byte a plain record; a batch frame's length field reads as past the maximum to a 0.1.0 reader |
@@ -180,7 +204,11 @@ case. These planted bugs were each caught (exit 1) and then reverted:
   which is the 0.1.0 behaviour: 4 cases fail, starting with the cut at every
   byte;
 - `recover` calling a checksum mismatch a torn tail: both flipped-bit cases
-  fail.
+  fail;
+- `read_log` treating every open error as an empty log (0.2's behaviour): 2
+  cases fail;
+- `recover` reading a zero tail as empty records (also 0.2's): 2 cases fail;
+- one wrong bit in one entry of the CRC table: the table case fails.
 
 The torn-tail repair is the subtle case. Leave a torn tail in place and the next append
 writes a perfectly good record straight after a partial frame; every future read

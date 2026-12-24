@@ -3,14 +3,13 @@ mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use length
 from Rattle.rattle_journal.crate.given {𝓁} use
-    crc32c-given, frame_flagged-given, frame_all-given, unpack_batch-given, recover-given
+    crc32c-given, frame_flagged-given, frame_all-given, frame_inner-given, unpack_batch-given,
+    written_len-given, recover-given
 
 abbrev pub crc32c : crc32c-given
 crc32c = record {
   loop-i = λ now. now.i ≤ length now.args.data.now;
   loop-i-measure = λ now. length now.args.data - now.i;
-  loop-bit = λ now. now.bit ≤ 8;
-  loop-bit-measure = λ now. 8 - now.bit;
 }
 
 abbrev pub frame_flagged : frame_flagged-given
@@ -35,8 +34,18 @@ abbrev pub frame_all : frame_all-given
 frame_all = record {
   loop-i = λ now. now.i ≤ length now.args.payloads.now;
   loop-i-measure = λ now. length now.args.payloads - now.i;
-  loop-k = λ now. now.k ≤ length now.framed;
-  loop-k-measure = λ now. length now.framed - now.k;
+}
+
+abbrev pub frame_inner : frame_inner-given
+frame_inner = record {
+  loop-i = λ now. now.i ≤ length now.args.payloads.now;
+  loop-i-measure = λ now. length now.args.payloads - now.i;
+}
+
+abbrev pub written_len : written_len-given
+written_len = record {
+  loop-end = λ now. now.end ≤ length now.args.log.now;
+  loop-end-measure = λ now. now.end;
 }
 
 abbrev pub unpack_batch : unpack_batch-given
