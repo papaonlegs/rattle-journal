@@ -235,7 +235,7 @@ fn frame_inner(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>> {
 /// of it sits under one length and one CRC, so a crash that keeps part of it
 /// leaves a torn tail that `recover` drops entire. One payload is framed as a
 /// plain record, which is just as atomic and which a 0.1.0 reader can still
-/// read. No payloads give no bytes.
+/// read (unless it is empty; see `frame`). No payloads give no bytes.
 ///
 /// `None` if any payload is over `MAX_RECORD`, or if the framed batch is: a
 /// batch is bounded like a record, so its eight bytes of header per record
@@ -331,8 +331,24 @@ fn written_len(log: &[u8]) -> usize {
     end
 }
 
+/// Whether the bytes from `body` on are a whole payload with this checksum. If
+/// so, a length that runs past them is damaged, and the record is not torn.
+#[total]
+fn rest_is_whole(log: &[u8], body: usize, want: u32) -> bool {
+    match log.get(body..) {
+        Some(rest) => rest.len() > 0 && crc32c(rest) == want,
+        None => false,
+    }
+}
+
 /// Split a log into records, stopping at the first frame that is not whole and
 /// valid.
+///
+/// The checksum does not cover the length, so a damaged length that runs past
+/// the end of the log looks like a torn tail. In the last record it is told
+/// apart, because the rest of the log then matches the checksum. Further up it
+/// is not: everything after it is taken for the torn record. A caller that can
+/// recognise its own records should look for one in the tail before cutting it.
 ///
 /// Zero bytes from the end of the last whole record to the end of the log are a
 /// torn tail: some filesystems, after a crash, keep a file's new length without
@@ -376,7 +392,7 @@ pub fn recover(log: &[u8]) -> Recovered {
                 // Compared by subtraction: `body + size` is the sum that can
                 // overflow, and it is formed from a length the file supplied.
                 if size > log.len() - body {
-                    stopped = Stopped::TornTail;
+                    stopped = if rest_is_whole(log, body, want) { Stopped::Corrupt } else { Stopped::TornTail };
                     at = log.len();
                 } else {
                     let mut payload: Vec<u8> = Vec::new();
@@ -532,13 +548,15 @@ pub fn read_from(path: &str, from: usize) -> io::Result<Recovered> {
 pub fn read_first(path: &str) -> io::Result<Option<Vec<u8>>> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    if len < HEADER_LEN as u64 {
-        return Ok(None);
-    }
     let mut header: [u8; 8] = [0; 8];
-    file.read_exact(&mut header)?;
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) => {
+            return if e.kind() == io::ErrorKind::UnexpectedEof { Ok(None) } else { Err(e) };
+        }
+    }
     let size = (read_be_u32(&header, 0) & LENGTH_MASK) as usize;
-    if size > MAX_RECORD || (size as u64) > len - (HEADER_LEN as u64) {
+    if size > MAX_RECORD || (size as u64) > len.saturating_sub(HEADER_LEN as u64) {
         return Ok(None);
     }
     let mut bytes: Vec<u8> = Vec::new();
@@ -577,21 +595,32 @@ pub fn sync_dir(dir: &str) -> io::Result<()> {
     file.sync_all()
 }
 
+#[partial]
+#[unconfined]
+fn write_and_sync(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    // Before the rename, not after: renaming a file whose contents are still
+    // in the page cache publishes a name that may point at nothing.
+    file.sync_all()
+}
+
 /// Replace a file atomically: scratch, sync, rename, sync the directory.
 ///
 /// `scratch` must sit in the same directory as `path`, because `rename` is only
 /// atomic within a filesystem. The caller names it rather than this choosing,
 /// so that a caller holding a lock can pick a name nothing else will collide
-/// with.
+/// with. If anything fails before the rename, the scratch file is removed, so
+/// that a full disk is not left fuller.
 #[partial]
 #[unconfined]
 pub fn write_atomically(path: &str, scratch: &str, dir: &str, bytes: &[u8]) -> io::Result<()> {
-    {
-        let mut file = File::create(scratch)?;
-        file.write_all(bytes)?;
-        // Before the rename, not after: renaming a file whose contents are still
-        // in the page cache publishes a name that may point at nothing.
-        file.sync_all()?;
+    match write_and_sync(scratch, bytes) {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(scratch);
+            return Err(e);
+        }
     }
     std::fs::rename(scratch, path)?;
     sync_dir(dir)

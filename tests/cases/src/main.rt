@@ -15,7 +15,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::ExitCode;
 use std::string::String;
 use std::vec::Vec;
@@ -267,16 +267,22 @@ fn check_reading(out: &mut Vec<u8>, fails: &mut u32, dir: &str) -> io::Result<()
     say(
         out,
         fails,
-        read_log("/proc/self/mem").is_err() && read_from("/proc/self/mem", 0).is_err(),
+        read_log("/proc/self/mem").is_err()
+            && read_from("/proc/self/mem", 0).is_err()
+            && read_first("/proc/self/mem").is_err(),
         "  and one that opens but can't be read",
     );
     fs::set_permissions(log.as_str(), fs::Permissions::from_mode(0))?;
     if fs::read(log.as_str()).is_ok() {
         put(out, "skip   no permission: this user may read everything (root)\n");
     } else {
-        let denied = match read_log(log.as_str()) {
-            Ok(_) => false,
-            Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+        let denied = match (read_log(log.as_str()), read_from(log.as_str(), 0), read_first(log.as_str())) {
+            (Err(a), Err(b), Err(c)) => {
+                a.kind() == io::ErrorKind::PermissionDenied
+                    && b.kind() == io::ErrorKind::PermissionDenied
+                    && c.kind() == io::ErrorKind::PermissionDenied
+            }
+            _ => false,
         };
         say(out, fails, denied, "  and one this user may not read is PermissionDenied");
     }
@@ -287,6 +293,13 @@ fn check_reading(out: &mut Vec<u8>, fails: &mut u32, dir: &str) -> io::Result<()
         Err(e) => e.kind() == io::ErrorKind::NotFound,
     };
     say(out, fails, missing, "  read_from calls a missing file NotFound");
+    say(
+        out,
+        fails,
+        read_first(absent.as_str()).is_err() && truncate_to(absent.as_str(), 0).is_err() && fs::metadata(absent.as_str()).is_err(),
+        "  read_first and truncate_to refuse a missing file, and don't make it",
+    );
+    say(out, fails, read_from(dir, 0).is_err() && read_first(dir).is_err(), "  and a folder is an error to both readers");
 
     let first = read_from(log.as_str(), 0)?;
     append(log.as_str(), "two".as_bytes())?;
@@ -435,6 +448,17 @@ fn check_crash(out: &mut Vec<u8>, fails: &mut u32) {
         "  and nothing after it is returned, rather than a hole presented as history",
     );
 
+    // Damage to the last record's length alone. The rest of the log still
+    // matches the checksum, so nothing was cut off.
+    let long = flip(batch.as_slice(), 13 + 2, 0x10);
+    let bad = recover(long.as_slice());
+    say(
+        out,
+        fails,
+        bad.stopped == Stopped::Corrupt && bad.records.len() == 1,
+        "  a damaged length in the last record is corruption, not a torn tail",
+    );
+
     // An absurd length field, which without a cap is a 4 GiB allocation.
     let huge: [u8; 12] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
     say(
@@ -513,6 +537,17 @@ fn check_disk(out: &mut Vec<u8>, fails: &mut u32, dir: &str) -> io::Result<()> {
         fails,
         fs::metadata(scratch.as_str()).is_err(),
         "  and leaves no scratch file behind",
+    );
+
+    // A disk with no room, played by /dev/full.
+    let _ = symlink("/dev/full", scratch.as_str());
+    let full = write_atomically(snap.as_str(), scratch.as_str(), dir, "third snapshot".as_bytes()).is_err();
+    let snapped = fs::read(snap.as_str())?;
+    say(
+        out,
+        fails,
+        full && snapped.as_slice() == "second snapshot".as_bytes() && fs::symlink_metadata(scratch.as_str()).is_err(),
+        "  on a full disk the old snapshot stays and the scratch file goes",
     );
 
     // Checkpoint: snapshot, then empty the log.

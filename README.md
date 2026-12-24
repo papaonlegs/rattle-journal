@@ -30,7 +30,7 @@ bazel_dep(name = "rattle_journal", version = "0.3.0")
 ```
 
 ```rattle
-use rattle_journal::{append, append_all, read_log, truncate_to, checkpoint};
+use rattle_journal::{Stopped, append, append_all, read_log, truncate_to};
 
 // One record, durable when this returns.
 append("/var/lib/app/audit.log", record)?;
@@ -42,8 +42,12 @@ append_all("/var/lib/app/audit.log", &records)?;
 // At startup.
 let state = read_log("/var/lib/app/audit.log")?;
 for record in state.records { /* apply */ }
-if state.stopped != Stopped::Clean {
-    truncate_to("/var/lib/app/audit.log", state.good_bytes)?;
+match state.stopped {
+    Stopped::Clean => {}
+    // A crash cut the last write short. Remove it, or later appends are lost.
+    Stopped::TornTail => truncate_to("/var/lib/app/audit.log", state.good_bytes)?,
+    // Damage, not a crash. Cutting here would delete every record after it.
+    Stopped::Corrupt | Stopped::TooLong => return Err(io::Error::from(io::ErrorKind::InvalidData)),
 }
 ```
 
@@ -57,6 +61,7 @@ pub fn frame_all(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>>    // plain records
 pub fn frame_batch(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>>  // one batch frame; crash-atomic
 pub fn recover(log: &[u8]) -> Recovered
 pub fn stopped_name(s: &Stopped) -> &'static str
+pub fn scratch_name(path: &str) -> String
 
 // IO, #[unconfined]
 pub fn append(path: &str, payload: &[u8]) -> io::Result<()>
@@ -95,11 +100,21 @@ pub struct Recovered { records: Vec<Vec<u8>>, good_bytes: usize, stopped: Stoppe
   empty records at the very end of a log written by 0.1 or 0.2 are no longer
   returned, because they look exactly the same. Empty records with anything
   after them read as before.
+- **A damaged length in the last record is `Corrupt`.** It used to read as a
+  torn tail. Further up in a log it still does; see "The length is not covered"
+  below.
+- `write_atomically` removes its scratch file when it fails, so a full disk is
+  not left fuller.
 - `read_from` and `read_first` are new. CRC-32C uses a table; its values are
   the same.
 
 Logs and snapshots written by 0.1 and 0.2 are read as they are, with that one
-exception.
+exception. The other way round, 0.2 reads everything 0.3 writes, and 0.1 stops
+with `TooLong` at a batch or an empty record.
+
+**The README's start-up example was wrong before 0.3.0.** It cut the log back
+whatever had stopped the read, so one damaged record made it delete every record
+after it. If you copied it, cut only on `TornTail`, as in the example above.
 
 ## Decisions worth knowing about
 
@@ -123,7 +138,7 @@ version: **every log 0.1.0 wrote reads the same under 0.2.0.** The other
 direction does not hold. A 0.1.0 reader meeting a batch frame sees a length past
 the maximum and stops with `TooLong` — it refuses the batch rather than
 half-reading it, but it cannot read past it. A one-record `append_all` is
-written as a plain record, which any version reads.
+written as a plain record, which any version reads, unless that record is empty.
 
 A batch is bounded like a record: the framed batch, eight header bytes per
 record included, must fit in `MAX_RECORD`, or `append_all` returns
@@ -144,6 +159,19 @@ worst available behaviour.
 state after a power cut and needs no alarm. A checksum mismatch in a complete
 record is not expected and should wake somebody. Collapsing them into one error
 means an operator cannot tell a normal restart from bit rot.
+
+**The length is not covered by the checksum.** If a length is damaged so that it
+runs past the end of the log, the read stops there with `TornTail`, as if
+everything after it were one unfinished record. In the last record this is told
+apart: the rest of the log then matches the checksum, and the answer is
+`Corrupt`. Further up it is not, and cutting such a tail deletes good records. A
+caller that can recognise its own records should look for one in the tail before
+it cuts; rattle-store does.
+
+**Some crash states read as `Corrupt`.** If a filesystem keeps a file's new
+length after a power cut but only some of its last pages, a half-written last
+record can have zeros inside it. It then fails its checksum. No record that was
+acknowledged is lost, but the reader can't tell this from damage and says so.
 
 **`frame` refuses an oversized payload rather than taking a precondition.** A
 `requires` clause would push an obligation onto every caller; silently
@@ -178,7 +206,7 @@ because a syscall may block, so those functions are `#[unconfined]` and their
 correctness rests on the kernel honouring fsync. Nothing in this crate is a
 crash-consistency theorem.
 
-**Tested:** 51 cases (50 as root, which may read anything), self-checking, exits non-zero on failure.
+**Tested:** 55 cases (54 as root, which may read anything), self-checking, exits non-zero on failure.
 
 ```bash
 bazel run //tests/cases:cases -- /tmp/journal-test
@@ -188,10 +216,10 @@ bazel run //tests/cases:cases -- /tmp/journal-test
 |---|---|
 | CRC-32C | `crc32c("")`, the standard check value `crc32c("123456789") == 0xe3069283`, that it is *not* the IEEE polynomial gzip uses, and that every table entry and every length from 0 to 256 bytes agrees with a bit-at-a-time version |
 | Framing | header size, round-trip, empty log |
-| **Crash simulation** | a cut mid-record keeps every earlier record; a cut inside a header; `good_bytes` lands just past the last whole record; a flipped bit reads as `Corrupt` not `TornTail`; a 4 GiB length is refused not allocated; 512 bytes of noise yield nothing |
+| **Crash simulation** | a cut mid-record keeps every earlier record; a cut inside a header; `good_bytes` lands just past the last whole record; a flipped bit reads as `Corrupt` not `TornTail`; a damaged length in the last record reads as `Corrupt`; a 4 GiB length is refused not allocated; 512 bytes of noise yield nothing |
 | Zero tails, empty records | 1 to 40 zero bytes after the last record are a torn tail; a log of only zeros has no records; empty records survive at the end of a log, in a batch and in `frame_all`; an empty record from 0.2 with a record after it reads as before |
 | Reading | a log behind a bad path, a folder in its place, one that opens but can't be read, and one without permission are each an error; `read_from` returns only what was appended since, counts `good_bytes` from the start of the file, and refuses a file that has become shorter; `read_first` gives the first record, or `None` if it is damaged or cut |
-| On disk | append order, a missing log is empty rather than an error, batched append, atomic replace over an existing file with no scratch left behind, checkpoint, and — **the one that matters** — that truncating a torn tail lets later appends be read instead of silently discarded |
+| On disk | append order, a missing log is empty rather than an error, batched append, atomic replace over an existing file with no scratch left behind, not even when the disk is full, checkpoint, and — **the one that matters** — that truncating a torn tail lets later appends be read instead of silently discarded |
 | **Batch atomicity** | a cut at *every byte* inside a three-record `append_all` batch leaves none of it, with `good_bytes` before the batch; the whole batch reads back in order; a record appended after a batch reads after it |
 | Compatibility | a log of plain records as 0.1.0 wrote reads as before; a one-record batch is byte-for-byte a plain record; a batch frame's length field reads as past the maximum to a 0.1.0 reader |
 | Damaged batches | a CRC-valid batch whose insides do not parse is `Corrupt` and keeps nothing; a flipped bit inside a batch is `Corrupt` and keeps nothing of it; a batch past `MAX_RECORD` once framed is refused |
