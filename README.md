@@ -93,7 +93,8 @@ pub struct Recovered { records: Vec<Vec<u8>>, good_bytes: usize, stopped: Stoppe
   records.** 0.3.0 dealt with a log that ends in zeros. If a later part of the
   record had arrived, the zeros before it still read as records. The cost is the
   same as in 0.3.0: real empty records from 0.1 or 0.2 just before a torn or
-  damaged record are not returned either.
+  damaged record are not returned either. And if a disk later loses the front
+  of the very last record, that looks like a crash too.
 
 ## Changes in 0.3.0
 
