@@ -40,7 +40,7 @@
 #![total(derives)]
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::io::{self};
 use std::vec::Vec;
 use std::string::String;
@@ -68,25 +68,56 @@ const LENGTH_MASK: u32 = 0x7fff_ffff;
 /// attacker: without a cap, four bytes can ask for a 4 GiB allocation.
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
 
+/// What eight shift steps of the reflected Castagnoli polynomial do to each
+/// possible low byte. The tests recompute every entry a bit at a time.
+const CRC_TABLE: [u32; 256] = [
+    0x00000000, 0xf26b8303, 0xe13b70f7, 0x1350f3f4, 0xc79a971f, 0x35f1141c, 0x26a1e7e8, 0xd4ca64eb,
+    0x8ad958cf, 0x78b2dbcc, 0x6be22838, 0x9989ab3b, 0x4d43cfd0, 0xbf284cd3, 0xac78bf27, 0x5e133c24,
+    0x105ec76f, 0xe235446c, 0xf165b798, 0x030e349b, 0xd7c45070, 0x25afd373, 0x36ff2087, 0xc494a384,
+    0x9a879fa0, 0x68ec1ca3, 0x7bbcef57, 0x89d76c54, 0x5d1d08bf, 0xaf768bbc, 0xbc267848, 0x4e4dfb4b,
+    0x20bd8ede, 0xd2d60ddd, 0xc186fe29, 0x33ed7d2a, 0xe72719c1, 0x154c9ac2, 0x061c6936, 0xf477ea35,
+    0xaa64d611, 0x580f5512, 0x4b5fa6e6, 0xb93425e5, 0x6dfe410e, 0x9f95c20d, 0x8cc531f9, 0x7eaeb2fa,
+    0x30e349b1, 0xc288cab2, 0xd1d83946, 0x23b3ba45, 0xf779deae, 0x05125dad, 0x1642ae59, 0xe4292d5a,
+    0xba3a117e, 0x4851927d, 0x5b016189, 0xa96ae28a, 0x7da08661, 0x8fcb0562, 0x9c9bf696, 0x6ef07595,
+    0x417b1dbc, 0xb3109ebf, 0xa0406d4b, 0x522bee48, 0x86e18aa3, 0x748a09a0, 0x67dafa54, 0x95b17957,
+    0xcba24573, 0x39c9c670, 0x2a993584, 0xd8f2b687, 0x0c38d26c, 0xfe53516f, 0xed03a29b, 0x1f682198,
+    0x5125dad3, 0xa34e59d0, 0xb01eaa24, 0x42752927, 0x96bf4dcc, 0x64d4cecf, 0x77843d3b, 0x85efbe38,
+    0xdbfc821c, 0x2997011f, 0x3ac7f2eb, 0xc8ac71e8, 0x1c661503, 0xee0d9600, 0xfd5d65f4, 0x0f36e6f7,
+    0x61c69362, 0x93ad1061, 0x80fde395, 0x72966096, 0xa65c047d, 0x5437877e, 0x4767748a, 0xb50cf789,
+    0xeb1fcbad, 0x197448ae, 0x0a24bb5a, 0xf84f3859, 0x2c855cb2, 0xdeeedfb1, 0xcdbe2c45, 0x3fd5af46,
+    0x7198540d, 0x83f3d70e, 0x90a324fa, 0x62c8a7f9, 0xb602c312, 0x44694011, 0x5739b3e5, 0xa55230e6,
+    0xfb410cc2, 0x092a8fc1, 0x1a7a7c35, 0xe811ff36, 0x3cdb9bdd, 0xceb018de, 0xdde0eb2a, 0x2f8b6829,
+    0x82f63b78, 0x709db87b, 0x63cd4b8f, 0x91a6c88c, 0x456cac67, 0xb7072f64, 0xa457dc90, 0x563c5f93,
+    0x082f63b7, 0xfa44e0b4, 0xe9141340, 0x1b7f9043, 0xcfb5f4a8, 0x3dde77ab, 0x2e8e845f, 0xdce5075c,
+    0x92a8fc17, 0x60c37f14, 0x73938ce0, 0x81f80fe3, 0x55326b08, 0xa759e80b, 0xb4091bff, 0x466298fc,
+    0x1871a4d8, 0xea1a27db, 0xf94ad42f, 0x0b21572c, 0xdfeb33c7, 0x2d80b0c4, 0x3ed04330, 0xccbbc033,
+    0xa24bb5a6, 0x502036a5, 0x4370c551, 0xb11b4652, 0x65d122b9, 0x97baa1ba, 0x84ea524e, 0x7681d14d,
+    0x2892ed69, 0xdaf96e6a, 0xc9a99d9e, 0x3bc21e9d, 0xef087a76, 0x1d63f975, 0x0e330a81, 0xfc588982,
+    0xb21572c9, 0x407ef1ca, 0x532e023e, 0xa145813d, 0x758fe5d6, 0x87e466d5, 0x94b49521, 0x66df1622,
+    0x38cc2a06, 0xcaa7a905, 0xd9f75af1, 0x2b9cd9f2, 0xff56bd19, 0x0d3d3e1a, 0x1e6dcdee, 0xec064eed,
+    0xc38d26c4, 0x31e6a5c7, 0x22b65633, 0xd0ddd530, 0x0417b1db, 0xf67c32d8, 0xe52cc12c, 0x1747422f,
+    0x49547e0b, 0xbb3ffd08, 0xa86f0efc, 0x5a048dff, 0x8ecee914, 0x7ca56a17, 0x6ff599e3, 0x9d9e1ae0,
+    0xd3d3e1ab, 0x21b862a8, 0x32e8915c, 0xc083125f, 0x144976b4, 0xe622f5b7, 0xf5720643, 0x07198540,
+    0x590ab964, 0xab613a67, 0xb831c993, 0x4a5a4a90, 0x9e902e7b, 0x6cfbad78, 0x7fab5e8c, 0x8dc0dd8f,
+    0xe330a81a, 0x115b2b19, 0x020bd8ed, 0xf0605bee, 0x24aa3f05, 0xd6c1bc06, 0xc5914ff2, 0x37faccf1,
+    0x69e9f0d5, 0x9b8273d6, 0x88d28022, 0x7ab90321, 0xae7367ca, 0x5c18e4c9, 0x4f48173d, 0xbd23943e,
+    0xf36e6f75, 0x0105ec76, 0x12551f82, 0xe03e9c81, 0x34f4f86a, 0xc69f7b69, 0xd5cf889d, 0x27a40b9e,
+    0x79b737ba, 0x8bdcb4b9, 0x988c474d, 0x6ae7c44e, 0xbe2da0a5, 0x4c4623a6, 0x5f16d052, 0xad7d5351,
+];
+
 /// CRC-32C, the Castagnoli polynomial, reflected.
 ///
 /// Castagnoli rather than the IEEE polynomial that gzip uses, because it has
 /// better error detection on short records and is what storage formats
-/// conventionally pick. Written a bit at a time: a table would be faster, but
-/// this runs over a few hundred kilobytes at startup and the table has to be
-/// built somewhere.
+/// conventionally pick. One table lookup per byte; the values are the same as
+/// the bit-at-a-time loop that 0.2 used.
 #[total]
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     let mut i: usize = 0;
     while i < data.len() {
-        crc = crc ^ (data[i] as u32);
-        let mut bit: usize = 0;
-        while bit < 8 {
-            let mask: u32 = if (crc & 1) == 1 { 0x82f6_3b78 } else { 0 };
-            crc = (crc >> 1) ^ mask;
-            bit += 1;
-        }
+        let low = (crc & 0xff) as u8;
+        crc = (crc >> 8) ^ CRC_TABLE[(low ^ data[i]) as usize];
         i += 1;
     }
     crc ^ 0xffff_ffff
@@ -118,8 +149,17 @@ fn read_be_u32(bytes: &[u8], at: usize) -> u32
 /// The checksum covers the payload only. Covering the length too would be
 /// marginally stronger, but then a corrupt length cannot be distinguished from a
 /// corrupt payload, and the recovery path wants to tell those apart.
+///
+/// An empty payload is framed as a batch holding one empty record. Its plain
+/// frame would be eight zero bytes, which is also what a crash can leave at the
+/// end of a file whose length was recorded before its contents, and `recover`
+/// reads zeros at the end of a log as that. A 0.2 reader reads this frame too.
 #[total]
 pub fn frame(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() == 0 {
+        let inner = frame_flagged(payload, 0)?;
+        return frame_flagged(inner.as_slice(), BATCH_FLAG);
+    }
     frame_flagged(payload, 0)
 }
 
@@ -165,31 +205,37 @@ fn frame_flagged(payload: &[u8], flag: u32) -> Option<Vec<u8>> {
 /// unit, use `frame_batch`, which is what `append_all` does.
 #[total]
 pub fn frame_all(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>> {
-    let mut batch: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut i: usize = 0;
     while i < payloads.len() {
-        match frame(payloads[i].as_slice()) {
-            Some(framed) => {
-                let mut k: usize = 0;
-                while k < framed.len() {
-                    batch.push(framed[k]);
-                    k += 1;
-                }
-            }
-            None => return None,
-        }
+        let framed = frame(payloads[i].as_slice())?;
+        out.extend_from_slice(framed.as_slice());
         i += 1;
     }
-    Some(batch)
+    Some(out)
+}
+
+/// The inside of a batch frame: every payload as a plain frame, the empty ones
+/// too, since the batch's own header is never all zeros.
+#[total]
+fn frame_inner(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < payloads.len() {
+        let framed = frame_flagged(payloads[i].as_slice(), 0)?;
+        out.extend_from_slice(framed.as_slice());
+        i += 1;
+    }
+    Some(out)
 }
 
 /// Frame several payloads as one batch frame: all of them or none survive.
 ///
-/// The payload of the batch frame is `frame_all` of the payloads, and the whole
+/// The payload of the batch frame is the payloads' plain frames, and the whole
 /// of it sits under one length and one CRC, so a crash that keeps part of it
 /// leaves a torn tail that `recover` drops entire. One payload is framed as a
 /// plain record, which is just as atomic and which a 0.1.0 reader can still
-/// read. No payloads give no bytes.
+/// read (unless it is empty; see `frame`). No payloads give no bytes.
 ///
 /// `None` if any payload is over `MAX_RECORD`, or if the framed batch is: a
 /// batch is bounded like a record, so its eight bytes of header per record
@@ -199,10 +245,7 @@ pub fn frame_batch(payloads: &Vec<Vec<u8>>) -> Option<Vec<u8>> {
     if payloads.len() == 1 {
         return frame(payloads[0].as_slice());
     }
-    let inner = match frame_all(payloads) {
-        Some(bytes) => bytes,
-        None => return None,
-    };
+    let inner = frame_inner(payloads)?;
     if inner.len() == 0 {
         return Some(inner);
     }
@@ -252,8 +295,9 @@ fn unpack_batch(body: &[u8]) -> Option<Vec<Vec<u8>>> {
 pub enum Stopped {
     /// Every byte was a complete, checksum-valid record.
     Clean,
-    /// The last record is incomplete — a crash during the write. Everything
-    /// before it is intact, which is the whole point of framing.
+    /// The last record is incomplete, or nothing but zero bytes follows the
+    /// last whole one — a crash during the write. Everything before it is
+    /// intact, which is the whole point of framing.
     TornTail,
     /// A record's length and checksum disagree with its bytes. Distinct from a
     /// torn tail: a torn tail is expected after a crash, this is not, and the
@@ -274,8 +318,44 @@ pub struct Recovered {
     pub stopped: Stopped,
 }
 
+/// The length of a log without its trailing zero bytes.
+#[total]
+fn written_len(log: &[u8]) -> usize {
+    let mut end = log.len();
+    while end > 0 {
+        if log[end - 1] != 0 {
+            return end;
+        }
+        end -= 1;
+    }
+    end
+}
+
+/// Whether the bytes from `body` on are a whole payload with this checksum. If
+/// so, a length that runs past them is damaged, and the record is not torn.
+#[total]
+fn rest_is_whole(log: &[u8], body: usize, want: u32) -> bool {
+    match log.get(body..) {
+        Some(rest) => rest.len() > 0 && crc32c(rest) == want,
+        None => false,
+    }
+}
+
 /// Split a log into records, stopping at the first frame that is not whole and
 /// valid.
+///
+/// The checksum does not cover the length, so a damaged length that runs past
+/// the end of the log looks like a torn tail. In the last record it is told
+/// apart, because the rest of the log then matches the checksum. Further up it
+/// is not: everything after it is taken for the torn record. A caller that can
+/// recognise its own records should look for one in the tail before cutting it.
+///
+/// Zero bytes from the end of the last whole record to the end of the log are a
+/// torn tail: some filesystems, after a crash, keep a file's new length without
+/// the bytes. Before 0.3.0 every eight of them read as an empty record, because
+/// the checksum of nothing is zero. A log written by 0.2 or 0.1 that *ends* in
+/// empty records now loses those, and only those: they are indistinguishable
+/// from this.
 ///
 /// A batch frame comes back as the records in it, in order, so `records` holds
 /// exactly the payloads that were appended. Its bytes are one frame: torn, it
@@ -291,11 +371,12 @@ pub fn recover(log: &[u8]) -> Recovered {
     let mut at: usize = 0;
     let mut good: usize = 0;
     let mut stopped = Stopped::Clean;
+    let written = written_len(log);
 
     // Stopping sets `at` to the end rather than clearing a flag, so the loop
     // measure strictly decreases on every path. `good` carries the answer.
     while at < log.len() {
-        if log.len() - at < HEADER_LEN {
+        if at >= written || log.len() - at < HEADER_LEN {
             stopped = Stopped::TornTail;
             at = log.len();
         } else {
@@ -311,7 +392,7 @@ pub fn recover(log: &[u8]) -> Recovered {
                 // Compared by subtraction: `body + size` is the sum that can
                 // overflow, and it is formed from a length the file supplied.
                 if size > log.len() - body {
-                    stopped = Stopped::TornTail;
+                    stopped = if rest_is_whole(log, body, want) { Stopped::Corrupt } else { Stopped::TornTail };
                     at = log.len();
                 } else {
                     let mut payload: Vec<u8> = Vec::new();
@@ -409,17 +490,83 @@ pub fn append_all(path: &str, payloads: &Vec<Vec<u8>>) -> io::Result<()> {
 
 /// Read a log back. A missing file is an empty log, not an error — that is the
 /// state before anything has been written.
+///
+/// Only a missing file. A file that is there and cannot be opened or read
+/// (permissions, too many open files, a failing disk) is an error: before 0.3.0
+/// every failure to open read as an empty log, and a caller that then wrote a
+/// snapshot would replace good data with nothing. A caller that knows the file
+/// must exist should use `read_from`, for which a missing file is an error too.
 #[partial]
 #[unconfined]
 pub fn read_log(path: &str) -> io::Result<Recovered> {
-    let mut bytes: Vec<u8> = Vec::new();
-    match File::open(path) {
-        Ok(mut file) => {
-            file.read_to_end(&mut bytes)?;
+    match read_from(path, 0) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                let nothing: [u8; 0] = [];
+                Ok(recover(&nothing))
+            } else {
+                Err(e)
+            }
         }
-        Err(_) => {}
     }
-    Ok(recover(bytes.as_slice()))
+}
+
+/// Read a log from a byte offset, which must be the end of a whole record:
+/// `good_bytes` of an earlier read. This is how a process that has already read
+/// a log picks up what others have appended since.
+///
+/// `good_bytes` in the answer counts from the start of the file, so it can be
+/// passed to `truncate_to` or to the next `read_from`. A file shorter than
+/// `from` is `UnexpectedEof`: the log was cut back or replaced, and what the
+/// caller read before is no longer what the file holds. A missing file is
+/// `NotFound`.
+#[partial]
+#[unconfined]
+pub fn read_from(path: &str, from: usize) -> io::Result<Recovered> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < from as u64 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    if from > 0 {
+        file.seek(SeekFrom::Start(from as u64))?;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut r = recover(bytes.as_slice());
+    r.good_bytes = r.good_bytes.saturating_add(from);
+    Ok(r)
+}
+
+/// Read only the first record of a log or snapshot, without reading the rest.
+///
+/// `None` if the file does not start with a whole, valid record. A batch frame
+/// gives its first record. A missing file is `NotFound`.
+#[partial]
+#[unconfined]
+pub fn read_first(path: &str) -> io::Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header: [u8; 8] = [0; 8];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) => {
+            return if e.kind() == io::ErrorKind::UnexpectedEof { Ok(None) } else { Err(e) };
+        }
+    }
+    let size = (read_be_u32(&header, 0) & LENGTH_MASK) as usize;
+    if size > MAX_RECORD || (size as u64) > len.saturating_sub(HEADER_LEN as u64) {
+        return Ok(None);
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(&header);
+    file.take(size as u64).read_to_end(&mut bytes)?;
+    let r = recover(bytes.as_slice());
+    if r.stopped != Stopped::Clean {
+        return Ok(None);
+    }
+    Ok(r.records.into_iter().next())
 }
 
 /// Drop a torn tail, leaving a clean log.
@@ -448,21 +595,32 @@ pub fn sync_dir(dir: &str) -> io::Result<()> {
     file.sync_all()
 }
 
+#[partial]
+#[unconfined]
+fn write_and_sync(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    // Before the rename, not after: renaming a file whose contents are still
+    // in the page cache publishes a name that may point at nothing.
+    file.sync_all()
+}
+
 /// Replace a file atomically: scratch, sync, rename, sync the directory.
 ///
 /// `scratch` must sit in the same directory as `path`, because `rename` is only
 /// atomic within a filesystem. The caller names it rather than this choosing,
 /// so that a caller holding a lock can pick a name nothing else will collide
-/// with.
+/// with. If anything fails before the rename, the scratch file is removed, so
+/// that a full disk is not left fuller.
 #[partial]
 #[unconfined]
 pub fn write_atomically(path: &str, scratch: &str, dir: &str, bytes: &[u8]) -> io::Result<()> {
-    {
-        let mut file = File::create(scratch)?;
-        file.write_all(bytes)?;
-        // Before the rename, not after: renaming a file whose contents are still
-        // in the page cache publishes a name that may point at nothing.
-        file.sync_all()?;
+    match write_and_sync(scratch, bytes) {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(scratch);
+            return Err(e);
+        }
     }
     std::fs::rename(scratch, path)?;
     sync_dir(dir)

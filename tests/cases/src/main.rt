@@ -15,13 +15,15 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::ExitCode;
 use std::string::String;
 use std::vec::Vec;
 
 use rattle_journal::{
     BATCH_FLAG, MAX_RECORD, Recovered, Stopped, append, append_all, checkpoint, crc32c, frame,
-    frame_all, frame_batch, read_log, recover, truncate_to, write_atomically,
+    frame_all, frame_batch, read_first, read_from, read_log, recover, truncate_to,
+    write_atomically,
 };
 
 #[total]
@@ -123,6 +125,233 @@ fn check_crc(out: &mut Vec<u8>, fails: &mut u32) {
     );
 }
 
+/// CRC-32C one bit at a time, straight from the polynomial: what the library
+/// did before it had a table, kept here to check the table against.
+#[total]
+fn slow_crc(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for b in data.iter() {
+        crc = crc ^ (*b as u32);
+        for _ in 0..8 {
+            let mask: u32 = if (crc & 1) == 1 { 0x82f6_3b78 } else { 0 };
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+/// One byte reaches every one of the table's 256 entries, so a single wrong
+/// entry fails the first case.
+#[total]
+fn check_crc_table(out: &mut Vec<u8>, fails: &mut u32) {
+    let mut wrong: usize = 0;
+    let mut long: Vec<u8> = Vec::new();
+    let mut b: u8 = 0;
+    for _ in 0..256 {
+        let one: [u8; 1] = [b];
+        if crc32c(&one) != slow_crc(&one) {
+            wrong = wrong.saturating_add(1);
+        }
+        long.push(b);
+        b = b.wrapping_add(1);
+    }
+    say(out, fails, wrong == 0, "  every table entry gives what the polynomial gives bit by bit");
+    let mut lengths_wrong: usize = 0;
+    for n in 0..257 {
+        let p = prefix(long.as_slice(), n);
+        if crc32c(p.as_slice()) != slow_crc(p.as_slice()) {
+            lengths_wrong = lengths_wrong.saturating_add(1);
+        }
+    }
+    say(out, fails, lengths_wrong == 0, "  and so does every length from 0 to 256 bytes");
+}
+
+/// Zeros at the end of a log are what a crash can leave when a file's length
+/// was recorded before its bytes. They are not records.
+#[total]
+fn check_zero_tail(out: &mut Vec<u8>, fails: &mut u32) {
+    put(out, "\nzero tails and empty records\n");
+    let mut log = match frame_all(&old_pair()) {
+        Some(b) => b,
+        None => Vec::new(),
+    };
+    let whole = log.len();
+    let mut wrong: usize = 0;
+    for _ in 0..40 {
+        log.push(0);
+        let r = recover(log.as_slice());
+        if r.records.len() != 2 || r.good_bytes != whole || r.stopped != Stopped::TornTail {
+            wrong = wrong.saturating_add(1);
+        }
+    }
+    say(out, fails, wrong == 0, "  1 to 40 zero bytes after the last record are a torn tail, not records");
+
+    let zeros: [u8; 64] = [0; 64];
+    let r = recover(&zeros);
+    say(
+        out,
+        fails,
+        r.records.len() == 0 && r.good_bytes == 0 && r.stopped == Stopped::TornTail,
+        "  a log of nothing but zeros has no records and is torn",
+    );
+
+    let empty: [u8; 0] = [];
+    let framed = match frame(&empty) {
+        Some(f) => f,
+        None => Vec::new(),
+    };
+    let back = recover(framed.as_slice());
+    say(
+        out,
+        fails,
+        back.stopped == Stopped::Clean && back.records.len() == 1 && record_is(&back, 0, ""),
+        "  an empty record at the end of a log is still read back",
+    );
+
+    let mut mixed: Vec<Vec<u8>> = Vec::new();
+    mixed.push(Vec::new());
+    mixed.push(bytes_of("x"));
+    mixed.push(Vec::new());
+    let batch_ok = match (frame_batch(&mixed), frame_all(&mixed)) {
+        (Some(a), Some(b)) => {
+            let ra = recover(a.as_slice());
+            let rb = recover(b.as_slice());
+            ra.stopped == Stopped::Clean
+                && rb.stopped == Stopped::Clean
+                && ra.records == mixed
+                && rb.records == mixed
+        }
+        _ => false,
+    };
+    say(out, fails, batch_ok, "  and so are empty records first and last, in a batch and in frame_all");
+
+    // 0.2 framed an empty record as eight zero bytes. One followed by a real
+    // record still reads.
+    let mut old: Vec<u8> = Vec::new();
+    for _ in 0..8 {
+        old.push(0);
+    }
+    match frame("later".as_bytes()) {
+        Some(f) => old.extend_from_slice(f.as_slice()),
+        None => {}
+    }
+    let r = recover(old.as_slice());
+    say(
+        out,
+        fails,
+        r.stopped == Stopped::Clean && r.records.len() == 2 && record_is(&r, 0, "") && record_is(&r, 1, "later"),
+        "  an empty record from 0.2 with a record after it reads as before",
+    );
+}
+
+/// Opening and reading: what is an empty log, and what is an error.
+#[unconfined]
+#[partial]
+fn check_reading(out: &mut Vec<u8>, fails: &mut u32, dir: &str) -> io::Result<()> {
+    put(out, "\nreading\n");
+    let log = join(dir, "read.log");
+    let _ = fs::remove_file(log.as_str());
+    append(log.as_str(), "one".as_bytes())?;
+
+    // Neither depends on permissions, which root ignores: a path that goes
+    // through a file, and a path that is a directory.
+    let through = join(log.as_str(), "store.snap");
+    say(
+        out,
+        fails,
+        read_log(through.as_str()).is_err(),
+        "  a log that can't be opened is an error, not an empty log",
+    );
+    say(out, fails, read_log(dir).is_err(), "  and so is a folder in its place");
+    // Opens, but reading it from the start is an IO error, for root too.
+    say(
+        out,
+        fails,
+        read_log("/proc/self/mem").is_err()
+            && read_from("/proc/self/mem", 0).is_err()
+            && read_first("/proc/self/mem").is_err(),
+        "  and one that opens but can't be read",
+    );
+    fs::set_permissions(log.as_str(), fs::Permissions::from_mode(0))?;
+    if fs::read(log.as_str()).is_ok() {
+        put(out, "skip   no permission: this user may read everything (root)\n");
+    } else {
+        let denied = match (read_log(log.as_str()), read_from(log.as_str(), 0), read_first(log.as_str())) {
+            (Err(a), Err(b), Err(c)) => {
+                a.kind() == io::ErrorKind::PermissionDenied
+                    && b.kind() == io::ErrorKind::PermissionDenied
+                    && c.kind() == io::ErrorKind::PermissionDenied
+            }
+            _ => false,
+        };
+        say(out, fails, denied, "  and one this user may not read is PermissionDenied");
+    }
+    fs::set_permissions(log.as_str(), fs::Permissions::from_mode(0o644))?;
+    let absent = join(dir, "nope.log");
+    let missing = match read_from(absent.as_str(), 0) {
+        Ok(_) => false,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    say(out, fails, missing, "  read_from calls a missing file NotFound");
+    say(
+        out,
+        fails,
+        read_first(absent.as_str()).is_err() && truncate_to(absent.as_str(), 0).is_err() && fs::metadata(absent.as_str()).is_err(),
+        "  read_first and truncate_to refuse a missing file, and don't make it",
+    );
+    say(out, fails, read_from(dir, 0).is_err() && read_first(dir).is_err(), "  and a folder is an error to both readers");
+
+    let first = read_from(log.as_str(), 0)?;
+    append(log.as_str(), "two".as_bytes())?;
+    append(log.as_str(), "three".as_bytes())?;
+    let rest = read_from(log.as_str(), first.good_bytes)?;
+    let all = read_log(log.as_str())?;
+    say(
+        out,
+        fails,
+        rest.records.len() == 2
+            && record_is(&rest, 0, "two")
+            && record_is(&rest, 1, "three")
+            && rest.stopped == Stopped::Clean,
+        "  read_from returns only what was appended since",
+    );
+    say(
+        out,
+        fails,
+        rest.good_bytes == all.good_bytes && all.records.len() == 3,
+        "  and its good_bytes counts from the start of the file",
+    );
+    let none = read_from(log.as_str(), all.good_bytes)?;
+    say(
+        out,
+        fails,
+        none.records.len() == 0 && none.good_bytes == all.good_bytes && none.stopped == Stopped::Clean,
+        "  at the end of the log it returns nothing, cleanly",
+    );
+    let past = match read_from(log.as_str(), all.good_bytes.saturating_add(1)) {
+        Ok(_) => false,
+        Err(e) => e.kind() == io::ErrorKind::UnexpectedEof,
+    };
+    say(out, fails, past, "  past the end it is an error: the log was cut back or replaced");
+
+    let head = read_first(log.as_str())?;
+    say(out, fails, head == Some(bytes_of("one")), "  read_first returns the first record");
+    let whole = fs::read(log.as_str())?;
+    let bad = flip(whole.as_slice(), 9, 0x20);
+    fs::write(log.as_str(), bad.as_slice())?;
+    let damaged = read_first(log.as_str())?;
+    let cut = prefix(whole.as_slice(), 10);
+    fs::write(log.as_str(), cut.as_slice())?;
+    let short = read_first(log.as_str())?;
+    say(
+        out,
+        fails,
+        damaged.is_none() && short.is_none(),
+        "  and None when that record is damaged or cut short",
+    );
+    Ok(())
+}
+
 #[total]
 fn check_framing(out: &mut Vec<u8>, fails: &mut u32) {
     put(out, "\nframing\n");
@@ -219,6 +448,17 @@ fn check_crash(out: &mut Vec<u8>, fails: &mut u32) {
         "  and nothing after it is returned, rather than a hole presented as history",
     );
 
+    // Damage to the last record's length alone. The rest of the log still
+    // matches the checksum, so nothing was cut off.
+    let long = flip(batch.as_slice(), 13 + 2, 0x10);
+    let bad = recover(long.as_slice());
+    say(
+        out,
+        fails,
+        bad.stopped == Stopped::Corrupt && bad.records.len() == 1,
+        "  a damaged length in the last record is corruption, not a torn tail",
+    );
+
     // An absurd length field, which without a cap is a 4 GiB allocation.
     let huge: [u8; 12] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
     say(
@@ -297,6 +537,17 @@ fn check_disk(out: &mut Vec<u8>, fails: &mut u32, dir: &str) -> io::Result<()> {
         fails,
         fs::metadata(scratch.as_str()).is_err(),
         "  and leaves no scratch file behind",
+    );
+
+    // A disk with no room, played by /dev/full.
+    let _ = symlink("/dev/full", scratch.as_str());
+    let full = write_atomically(snap.as_str(), scratch.as_str(), dir, "third snapshot".as_bytes()).is_err();
+    let snapped = fs::read(snap.as_str())?;
+    say(
+        out,
+        fails,
+        full && snapped.as_slice() == "second snapshot".as_bytes() && fs::symlink_metadata(scratch.as_str()).is_err(),
+        "  on a full disk the old snapshot stays and the scratch file goes",
     );
 
     // Checkpoint: snapshot, then empty the log.
@@ -569,10 +820,16 @@ fn main() -> ExitCode {
     let _ = fs::create_dir_all(dir.as_str());
 
     check_crc(&mut out, &mut fails);
+    check_crc_table(&mut out, &mut fails);
     check_framing(&mut out, &mut fails);
     check_crash(&mut out, &mut fails);
+    check_zero_tail(&mut out, &mut fails);
     if check_disk(&mut out, &mut fails, dir.as_str()).is_err() {
         say(&mut out, &mut fails, false, "  an IO error ended the on-disk cases");
+    }
+
+    if check_reading(&mut out, &mut fails, dir.as_str()).is_err() {
+        say(&mut out, &mut fails, false, "  an IO error ended the reading cases");
     }
 
     put(&mut out, "\nbatch atomicity\n");
