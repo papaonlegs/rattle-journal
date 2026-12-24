@@ -459,6 +459,24 @@ fn check_crash(out: &mut Vec<u8>, fails: &mut u32) {
         "  a damaged length in the last record is corruption, not a torn tail",
     );
 
+    // A last record of which only a later part arrived: its first bytes read as
+    // zeros. They must not become empty records.
+    let mut wrong: usize = 0;
+    let one = frame("one".as_bytes()).unwrap_or(Vec::new());
+    let big = frame("a record that is long enough to lose its first 24 bytes".as_bytes()).unwrap_or(Vec::new());
+    // The first three bytes of so short a length are zero anyway.
+    for zeros in 4..41 {
+        let mut half = one.clone();
+        for (i, &b) in big.iter().enumerate() {
+            half.push(if i < zeros { 0 } else { b });
+        }
+        let r = recover(half.as_slice());
+        if r.records.len() != 1 || r.good_bytes != one.len() || r.stopped == Stopped::Clean {
+            wrong = wrong.saturating_add(1);
+        }
+    }
+    say(out, fails, one.len() == 11 && big.len() > 60 && wrong == 0, "  zeros at the front of a half-written last record don't become empty records");
+
     // An absurd length field, which without a cap is a 4 GiB allocation.
     let huge: [u8; 12] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
     say(

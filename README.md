@@ -21,12 +21,12 @@ Four things, and implementations routinely miss the fourth:
 1. Append with `O_APPEND`, so concurrent appends cannot interleave inside a record.
 2. `sync_all` **after** the write. **`<File as Write>::flush` is a no-op in Rattle** — it returns `Ok(())` with no syscall — so code that relies on it has a journal which reports success and loses data on power failure.
 3. For a snapshot: write a scratch file, **sync it**, then `rename` over the destination. The rename is atomic, so a reader sees the old file or the new one, never half of one.
-4. **Then fsync the directory.** Until the directory entry is flushed, a crash can bring back the old file — or no file — even though every call returned success.
+4. **Then fsync the directory**, and likewise after making a log. Until the directory entry is flushed, a crash can bring back the old file — or no file — even though every call returned success.
 
 ## Use
 
 ```starlark
-bazel_dep(name = "rattle_journal", version = "0.3.0")
+bazel_dep(name = "rattle_journal", version = "0.3.1")
 ```
 
 ```rattle
@@ -82,6 +82,19 @@ pub const BATCH_FLAG: u32 = 0x8000_0000;
 pub enum Stopped { Clean, TornTail, Corrupt, TooLong }
 pub struct Recovered { records: Vec<Vec<u8>>, good_bytes: usize, stopped: Stopped }
 ```
+
+## Changes in 0.3.1
+
+- **The first append to a new log syncs its folder too.** Syncing a file doesn't
+  promise that its name lasts. The common Linux filesystems are believed to keep
+  it anyway, but POSIX doesn't say so. A folder that you may use but not read
+  can't be synced; that is left to whoever made it.
+- **Zeros at the front of a half-written last record are no longer empty
+  records.** 0.3.0 dealt with a log that ends in zeros. If a later part of the
+  record had arrived, the zeros before it still read as records. The cost is the
+  same as in 0.3.0: real empty records from 0.1 or 0.2 just before a torn or
+  damaged record are not returned either. And if a disk later loses the front
+  of the very last record, that looks like a crash too.
 
 ## Changes in 0.3.0
 
@@ -206,7 +219,7 @@ because a syscall may block, so those functions are `#[unconfined]` and their
 correctness rests on the kernel honouring fsync. Nothing in this crate is a
 crash-consistency theorem.
 
-**Tested:** 55 cases (54 as root, which may read anything), self-checking, exits non-zero on failure.
+**Tested:** 56 cases (55 as root, which may read anything), self-checking, exits non-zero on failure.
 
 ```bash
 bazel run //tests/cases:cases -- /tmp/journal-test
@@ -217,7 +230,7 @@ bazel run //tests/cases:cases -- /tmp/journal-test
 | CRC-32C | `crc32c("")`, the standard check value `crc32c("123456789") == 0xe3069283`, that it is *not* the IEEE polynomial gzip uses, and that every table entry and every length from 0 to 256 bytes agrees with a bit-at-a-time version |
 | Framing | header size, round-trip, empty log |
 | **Crash simulation** | a cut mid-record keeps every earlier record; a cut inside a header; `good_bytes` lands just past the last whole record; a flipped bit reads as `Corrupt` not `TornTail`; a damaged length in the last record reads as `Corrupt`; a 4 GiB length is refused not allocated; 512 bytes of noise yield nothing |
-| Zero tails, empty records | 1 to 40 zero bytes after the last record are a torn tail; a log of only zeros has no records; empty records survive at the end of a log, in a batch and in `frame_all`; an empty record from 0.2 with a record after it reads as before |
+| Zero tails, empty records | 1 to 40 zero bytes after the last record are a torn tail; a log of only zeros has no records; zeros at the front of a half-written last record are not records; empty records survive at the end of a log, in a batch and in `frame_all`; an empty record from 0.2 with a record after it reads as before |
 | Reading | a log behind a bad path, a folder in its place, one that opens but can't be read, and one without permission are each an error; `read_from` returns only what was appended since, counts `good_bytes` from the start of the file, and refuses a file that has become shorter; `read_first` gives the first record, or `None` if it is damaged or cut |
 | On disk | append order, a missing log is empty rather than an error, batched append, atomic replace over an existing file with no scratch left behind, not even when the disk is full, checkpoint, and — **the one that matters** — that truncating a torn tail lets later appends be read instead of silently discarded |
 | **Batch atomicity** | a cut at *every byte* inside a three-record `append_all` batch leaves none of it, with `good_bytes` before the batch; the whole batch reads back in order; a record appended after a batch reads after it |

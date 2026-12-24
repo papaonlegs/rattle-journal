@@ -355,7 +355,8 @@ fn rest_is_whole(log: &[u8], body: usize, want: u32) -> bool {
 /// the bytes. Before 0.3.0 every eight of them read as an empty record, because
 /// the checksum of nothing is zero. A log written by 0.2 or 0.1 that *ends* in
 /// empty records now loses those, and only those: they are indistinguishable
-/// from this.
+/// from this. The same goes for such records just before a torn or damaged one:
+/// they can be zeros inside a last record that was half written.
 ///
 /// A batch frame comes back as the records in it, in order, so `records` holds
 /// exactly the payloads that were appended. Its bytes are one frame: torn, it
@@ -372,6 +373,10 @@ pub fn recover(log: &[u8]) -> Recovered {
     let mut good: usize = 0;
     let mut stopped = Stopped::Clean;
     let written = written_len(log);
+    // What came before the latest run of frames of eight zero bytes.
+    let mut run = false;
+    let mut run_records: usize = 0;
+    let mut run_good: usize = 0;
 
     // Stopping sets `at` to the end rather than clearing a flag, so the loop
     // measure strictly decreases on every path. `good` carries the answer.
@@ -384,6 +389,11 @@ pub fn recover(log: &[u8]) -> Recovered {
             let batched = (field & BATCH_FLAG) != 0;
             let size = (field & LENGTH_MASK) as usize;
             let want = read_be_u32(log, at + 4);
+            if field == 0 && want == 0 && !run {
+                run = true;
+                run_records = records.len();
+                run_good = good;
+            }
             if size > MAX_RECORD {
                 stopped = Stopped::TooLong;
                 at = log.len();
@@ -412,6 +422,7 @@ pub fn recover(log: &[u8]) -> Recovered {
                                 records.append(&mut batch);
                                 at = body + size;
                                 good = at;
+                                run = false;
                             }
                             None => {
                                 stopped = Stopped::Corrupt;
@@ -419,6 +430,9 @@ pub fn recover(log: &[u8]) -> Recovered {
                             }
                         }
                     } else {
+                        if size > 0 {
+                            run = false;
+                        }
                         records.push(payload);
                         at = body + size;
                         good = at;
@@ -426,6 +440,11 @@ pub fn recover(log: &[u8]) -> Recovered {
                 }
             }
         }
+    }
+
+    if run && stopped != Stopped::Clean {
+        records.truncate(run_records);
+        good = run_good;
     }
 
     Recovered {
@@ -440,6 +459,39 @@ pub fn recover(log: &[u8]) -> Recovered {
 // mark because a syscall may block — so each function says `#[unconfined]` and
 // the correctness rests on the kernel honouring fsync.
 // ---------------------------------------------------------------------------
+
+/// The folder a path is in, as far as the path itself says.
+#[total]
+fn folder_of(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => {
+            if dir.len() == 0 { String::from("/") } else { String::from(dir) }
+        }
+        None => String::from("."),
+    }
+}
+
+/// Open a log for appending, and make it if it is missing.
+///
+/// Syncing a file doesn't promise that its name in the folder lasts, so while
+/// the log is empty the folder is synced first. A folder that may be used but
+/// not read can't be synced; that is left to whoever made it.
+#[partial]
+#[unconfined]
+fn open_to_append(path: &str) -> io::Result<File> {
+    let file = OpenOptions::new().append(true).create(true).open(path)?;
+    if file.metadata()?.len() == 0 {
+        match sync_dir(folder_of(path).as_str()) {
+            Ok(()) => {}
+            Err(e) => {
+                if e.kind() != io::ErrorKind::PermissionDenied {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(file)
+}
 
 /// Append one record and flush it to the platter.
 ///
@@ -458,7 +510,7 @@ pub fn append(path: &str, payload: &[u8]) -> io::Result<()> {
         Some(bytes) => bytes,
         None => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
     };
-    let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+    let mut file = open_to_append(path)?;
     file.write_all(framed.as_slice())?;
     file.sync_all()
 }
@@ -483,7 +535,7 @@ pub fn append_all(path: &str, payloads: &Vec<Vec<u8>>) -> io::Result<()> {
     if batch.len() == 0 {
         return Ok(());
     }
-    let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+    let mut file = open_to_append(path)?;
     file.write_all(batch.as_slice())?;
     file.sync_all()
 }
